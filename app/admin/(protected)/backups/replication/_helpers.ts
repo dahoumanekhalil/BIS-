@@ -29,6 +29,8 @@ import { getCurrentAdmin, type CurrentAdmin } from "@/lib/admin/auth";
 import { canWithOverrides, type Permission } from "@/lib/admin/rbac";
 import { audit } from "@/lib/admin/audit";
 
+const CUID_RE = /^c[a-z0-9]{24}$/;
+
 export async function requireReplicationPermission(
   perm: Permission,
   auditContext: {
@@ -65,7 +67,13 @@ export async function requireReplicationPermission(
     userId: admin.user.id,
     action: `${auditContext.baseAudit}.denied`,
     entity: auditContext.entity ?? "BackupReplication",
-    entityId: auditContext.entityId ?? auditContext.backupId,
+    // `backupId` is raw client input at this point (validation happens
+    // later, in the service) — only record it when it is a well-formed id.
+    entityId:
+      auditContext.entityId ??
+      (auditContext.backupId !== undefined && CUID_RE.test(auditContext.backupId)
+        ? auditContext.backupId
+        : undefined),
     meta: {
       neededPermission: perm,
       actorRole: admin.user.role
