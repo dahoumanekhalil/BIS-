@@ -11,6 +11,14 @@ import {
 } from "@/lib/admin/auth";
 import { hashPassword, verifyPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
+import {
+  ADMIN_REAUTH_FAILS_PER_ACTOR,
+  THROTTLED_MESSAGE,
+  adminReauthKey,
+  isBlocked,
+  record,
+  reset
+} from "@/lib/rate-limit";
 
 // Self-service admin account settings. Authorization here is deliberately
 // `requireAdmin()` and NOT `requirePermission(...)`: every authenticated
@@ -193,7 +201,21 @@ export async function changePasswordAction(
       message: "Session invalide. Reconnectez-vous."
     };
   }
+  // Shared per-admin re-auth throttle (same bucket as the restore
+  // re-auth), checked before scrypt.
+  const reauthKey = adminReauthKey(admin.user.id);
+  if (isBlocked(reauthKey, ADMIN_REAUTH_FAILS_PER_ACTOR)) {
+    await audit({
+      userId: admin.user.id,
+      action: "account.password.change.failed",
+      entity: "AdminUser",
+      entityId: admin.user.id,
+      meta: { reason: "rate_limited" }
+    });
+    return { status: "error", message: THROTTLED_MESSAGE };
+  }
   if (!verifyPassword(currentPassword, row.passwordHash)) {
+    record(reauthKey);
     // Do NOT reveal via field-level error whether the account exists.
     // Log the failure so brute-force attempts are auditable.
     await audit({
@@ -209,6 +231,8 @@ export async function changePasswordAction(
       fieldErrors: { currentPassword: "Mot de passe actuel incorrect." }
     };
   }
+
+  reset(reauthKey);
 
   await prisma.adminUser.update({
     where: { id: admin.user.id },

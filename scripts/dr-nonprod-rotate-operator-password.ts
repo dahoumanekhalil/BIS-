@@ -49,24 +49,26 @@ async function main(): Promise<void> {
     const newPassword = randomBytes(24).toString("base64url");
     const newHash = hashPassword(newPassword);
 
-    // Hash update + session revocation + audit row are one atomic DB change.
-    const sessionCount = await prisma.adminSession.count({ where: { userId: operator.id } });
-    const [, revoked] = await prisma.$transaction([
-      prisma.adminUser.update({
+    // Hash update + session revocation + audit row are one atomic DB change
+    // (DB-only; no external I/O inside the transaction). The audit records
+    // the count actually deleted inside the same transaction.
+    const revoked = await prisma.$transaction(async (tx) => {
+      await tx.adminUser.update({
         where: { id: operator.id },
         data: { passwordHash: newHash }
-      }),
-      prisma.adminSession.deleteMany({ where: { userId: operator.id } }),
-      prisma.auditLog.create({
+      });
+      const deleted = await tx.adminSession.deleteMany({ where: { userId: operator.id } });
+      await tx.auditLog.create({
         data: {
           userId: operator.id,
           action: "admin.password.rotate",
           entity: "AdminUser",
           entityId: operator.id,
-          meta: { tool: "dr-nonprod-rotate-operator-password", sessionsRevoked: sessionCount }
+          meta: { tool: "dr-nonprod-rotate-operator-password", sessionsRevoked: deleted.count }
         }
-      })
-    ]);
+      });
+      return deleted;
+    });
 
     await fs.writeFile(PASSWORD_FILE, newPassword + "\n", "utf8");
 

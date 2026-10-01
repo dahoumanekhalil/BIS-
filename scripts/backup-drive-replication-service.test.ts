@@ -733,6 +733,37 @@ describe("restoreFromDriveService — two-key gate", () => {
     }
   });
 
+  test("re-auth bucket is shared across surfaces (account form failures throttle restore)", async () => {
+    setDriveEnabledWithCanaryEnv();
+    let oauthFactoryCalls = 0;
+    _setOAuth2ClientFactoryForTesting(() => {
+      oauthFactoryCalls += 1;
+      throw new Error("Drive must not be contacted");
+    });
+    const prisma = await makePrisma();
+    const { adminReauthKey, ADMIN_REAUTH_FAILS_PER_ACTOR, record, reset } = await import("../lib/rate-limit");
+    const { runRestore } = await import("../lib/backup/restore");
+    const admin = await seedAdmin(prisma, "SUPER_ADMIN");
+    try {
+      const { backupId } = await seedBackupWithReplication(prisma);
+      const actor = { id: admin.id, role: admin.role };
+      const phrase = "RESTORE " + backupId.slice(0, 8);
+      // Exactly what changePasswordAction records on a wrong current password.
+      for (let i = 0; i < ADMIN_REAUTH_FAILS_PER_ACTOR; i++) record(adminReauthKey(admin.id));
+      const remote = await restoreFromDriveService({ actor, backupId, confirmationPhrase: phrase, adminPassword: "test-only-do-not-use" });
+      assert.equal(remote.ok, false);
+      if (!remote.ok) assert.equal(remote.code, "RATE_LIMITED");
+      const local = await runRestore({ actor, backupId, confirmationPhrase: phrase, adminPassword: "test-only-do-not-use", force: false });
+      assert.equal(local.ok, false);
+      assert.equal(local.code, "RATE_LIMITED");
+      assert.equal(oauthFactoryCalls, 0);
+    } finally {
+      reset(adminReauthKey(admin.id));
+      _setOAuth2ClientFactoryForTesting(null);
+      await prisma.$disconnect();
+    }
+  });
+
   test("INVALID_INPUT rejects empty confirmation phrase", async () => {
     setDriveEnabledWithCanaryEnv();
     const prisma = await makePrisma();

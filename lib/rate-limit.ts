@@ -22,6 +22,7 @@ import { hashPassword } from "@/lib/admin/password";
 //   register:attempt:<ip>
 //   login:ip:<ip>             login:email:<email>
 //   admin-login:ip:<ip>       admin-login:email:<email>
+//   admin-reauth:actor:<adminId>   (see adminReauthKey below)
 
 const WINDOW_MS = 1000 * 60 * 15;
 const MAX_BUCKETS = 5000;
@@ -71,6 +72,18 @@ export function record(key: string | null) {
 export function reset(key: string | null) {
   if (!key) return;
   attempts.delete(key);
+}
+
+// Re-authentication of an ALREADY signed-in admin (current-password check
+// on password change, password + phrase on restore). ONE bucket per admin
+// across every such surface: a stolen session must not get a fresh guess
+// budget on each form, otherwise the cheapest unthrottled one becomes the
+// password oracle for all the others. Callers check `isBlocked` BEFORE
+// scrypt, `record` on failure, `reset` on success.
+export const ADMIN_REAUTH_FAILS_PER_ACTOR = 5;
+
+export function adminReauthKey(adminId: string): string {
+  return `admin-reauth:actor:${adminId}`;
 }
 
 // Compared against when no account matches, so a missing email costs the same

@@ -9,7 +9,13 @@ import { prisma } from "@/lib/db";
 import { canWithOverrides } from "@/lib/admin/rbac";
 import { verifyPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
-import { isBlocked, record, reset } from "@/lib/rate-limit";
+import {
+  ADMIN_REAUTH_FAILS_PER_ACTOR,
+  adminReauthKey,
+  isBlocked,
+  record,
+  reset
+} from "@/lib/rate-limit";
 
 import {
   loadBackupSubkeys,
@@ -214,16 +220,16 @@ export function restoreConfirmationPhrase(backupId: string): string {
 }
 
 /**
- * Failed restore re-authentications allowed per actor per rate-limit
- * window (15 min, `lib/rate-limit`). One bucket is shared by the local
- * restore and the remote-restore pre-flight so alternating between the
- * two paths does not double the guess budget. Checked BEFORE scrypt, so
- * a throttled actor cannot keep the event loop busy either.
+ * Restore re-authentication uses the shared per-admin re-auth bucket
+ * (`lib/rate-limit` adminReauthKey — also used by the local restore,
+ * the remote-restore pre-flight and the account password change), so
+ * no surface gives a stolen session a fresh guess budget. Checked
+ * BEFORE scrypt, so a throttled actor cannot keep the event loop busy.
  */
-export const RESTORE_REAUTH_FAILS_PER_ACTOR = 5;
+export const RESTORE_REAUTH_FAILS_PER_ACTOR = ADMIN_REAUTH_FAILS_PER_ACTOR;
 
 export function restoreReauthRateKey(actorId: string): string {
-  return `backup-restore-reauth:actor:${actorId}`;
+  return adminReauthKey(actorId);
 }
 
 /**
@@ -251,25 +257,35 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
     }
 
     // ── 2. INPUT VALIDATION ─────────────────────────────────────────
-    if (!CUID_RE.test(opts.backupId)) {
+    if (typeof opts.backupId !== "string" || !CUID_RE.test(opts.backupId)) {
       throw new BackupRestoreError(
         "INVALID_INPUT",
         PUBLIC_MESSAGE.INVALID_INPUT,
         "backupId shape"
       );
     }
-    if (typeof opts.confirmationPhrase !== "string" || opts.confirmationPhrase.length === 0) {
+    // Same bounds as the remote-restore input schema (phrase ≤ 200,
+    // password ≤ 1024) so both entry points validate identically.
+    if (
+      typeof opts.confirmationPhrase !== "string" ||
+      opts.confirmationPhrase.length === 0 ||
+      opts.confirmationPhrase.length > 200
+    ) {
       throw new BackupRestoreError(
         "CONFIRMATION_INVALID",
         PUBLIC_MESSAGE.CONFIRMATION_INVALID,
-        "empty phrase"
+        "empty or oversized phrase"
       );
     }
-    if (typeof opts.adminPassword !== "string" || opts.adminPassword.length === 0) {
+    if (
+      typeof opts.adminPassword !== "string" ||
+      opts.adminPassword.length === 0 ||
+      opts.adminPassword.length > 1024
+    ) {
       throw new BackupRestoreError(
         "CONFIRMATION_INVALID",
         PUBLIC_MESSAGE.CONFIRMATION_INVALID,
-        "empty password"
+        "empty or oversized password"
       );
     }
 
