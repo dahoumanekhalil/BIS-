@@ -571,3 +571,11 @@ describe("verifyAdminLogin — requireSpeaker (speaker portal)", () => {
     });
   });
 });
+
+describe("verifyAdminLogin — password length cap", () => {
+  test("password over 1024 chars → INVALID_INPUT without touching the throttle", async () => {
+    const suffix = randomBytes(4).toString("hex");
+    const r = await verifyAdminLogin({ email: `cap-${suffix}@bis.dz`, password: "x".repeat(1025), ip: null });
+    assert.deepEqual(r, { ok: false, kind: "INVALID_INPUT" });
+  });
+});

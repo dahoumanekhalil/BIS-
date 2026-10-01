@@ -3,7 +3,11 @@
 import { revalidatePath } from "next/cache";
 import { AdminRole, AdminStatus } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { requirePermission } from "@/lib/admin/auth";
+import {
+  readSessionToken,
+  requirePermission,
+  revokeOtherAdminSessions
+} from "@/lib/admin/auth";
 import { hashPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
 
@@ -64,17 +68,29 @@ export async function updateUser(formData: FormData): Promise<UpdateUserResult> 
     if (password.length < 6) {
       return { status: "error", message: "Le mot de passe doit contenir au moins 6 caractères." };
     }
+    if (password.length > 1024) {
+      return { status: "error", message: "Mot de passe trop long." };
+    }
     updateData.passwordHash = hashPassword(password);
   }
 
   await prisma.adminUser.update({ where: { id }, data: updateData });
+
+  // A password reset must also end the account's existing sessions —
+  // otherwise a stolen session survives the reset that was meant to
+  // evict it. The acting admin's own current session is kept when they
+  // edit their own row (the helper excludes only that token).
+  const passwordChanged = password.length > 0;
+  const sessionsRevoked = passwordChanged
+    ? await revokeOtherAdminSessions(id, await readSessionToken())
+    : 0;
 
   await audit({
     userId: admin.user.id,
     action: "user.update",
     entity: "AdminUser",
     entityId: id,
-    meta: { name, email, role, status, passwordChanged: password.length > 0 },
+    meta: { name, email, role, status, passwordChanged, sessionsRevoked },
   });
 
   revalidatePath("/admin/(protected)/users");

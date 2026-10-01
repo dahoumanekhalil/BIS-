@@ -82,7 +82,9 @@ export async function verifyAdminLogin(input: {
 
   // Reject empty input BEFORE hitting the rate-limit or the DB. This
   // is a validation error, not a credential-guessing attempt.
-  if (!email || !password) {
+  // Length cap matches every other admin password surface (re-auth and
+  // restore cap at 1024) — bounds the scrypt input from a hostile client.
+  if (!email || !password || password.length > 1024) {
     return { ok: false, kind: "INVALID_INPUT" };
   }
 
