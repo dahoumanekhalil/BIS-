@@ -202,6 +202,15 @@ function loadRestoreTimeoutMs(): number {
 // ─── Orchestrator ───────────────────────────────────────────────────────────
 
 /**
+ * The exact confirmation phrase an operator must type to restore
+ * `backupId`. Single source of truth for `runRestore` and for the
+ * remote-restore pre-flight in `lib/backup/replication/service.ts`.
+ */
+export function restoreConfirmationPhrase(backupId: string): string {
+  return `RESTORE ${backupId.slice(0, 8)}`;
+}
+
+/**
  * Run a full restore. Blocks until either the restore commits or the
  * pipeline fails safely. NEVER throws — all outcomes are returned via
  * the `RestoreResult` sanitized shape. Internal detail lands in the
@@ -277,7 +286,7 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
     // "wrong phrase" (fast, no scrypt) from "wrong password" (slow,
     // scrypt-bound) — protecting the (already RBAC-gated) endpoint
     // from a phrase-enumeration oracle.
-    const expectedPhrase = `RESTORE ${opts.backupId.slice(0, 8)}`;
+    const expectedPhrase = restoreConfirmationPhrase(opts.backupId);
     const phraseOk = timingSafeStringEquals(opts.confirmationPhrase, expectedPhrase);
     // ALWAYS run verifyPassword so scrypt cost is paid either way — this
     // is what defeats the timing side-channel. Once both bits are

@@ -48,6 +48,7 @@ import {
   verifyRemoteService
 } from "../lib/backup/replication/service";
 import { _resetGoogleDriveConfigCache } from "../lib/backup/replication/config";
+import { _setOAuth2ClientFactoryForTesting } from "../lib/backup/replication/drive-client";
 import { REPLICATION_DESTINATION } from "../lib/backup/replication/uploader";
 
 // ─── Prisma ────────────────────────────────────────────────────────────────
@@ -651,6 +652,49 @@ describe("restoreFromDriveService — two-key gate", () => {
       await prisma.$disconnect();
     }
   });
+
+  // Regression: re-auth must happen BEFORE any Drive I/O. Previously the
+  // service downloaded from Drive, promoted files, and inserted a Backup
+  // row before `runRestore` checked the phrase + password.
+  for (const [label, phraseFor, password] of [
+    ["wrong password", (id: string) => "RESTORE " + id.slice(0, 8), "not-the-password"],
+    ["wrong phrase", (_id: string) => "RESTORE nope", "test-only-do-not-use"]
+  ] as const) {
+    test(`SUPER_ADMIN with ${label} → CONFIRMATION_INVALID before any Drive I/O`, async () => {
+      setDriveEnabledWithCanaryEnv();
+      let oauthFactoryCalls = 0;
+      _setOAuth2ClientFactoryForTesting(() => {
+        oauthFactoryCalls += 1;
+        throw new Error("Drive must not be contacted before re-auth");
+      });
+      const prisma = await makePrisma();
+      try {
+        const admin = await seedAdmin(prisma, "SUPER_ADMIN");
+        const { backupId } = await seedBackupWithReplication(prisma);
+        const backupsBefore = await prisma.backup.count();
+        const r = await restoreFromDriveService({
+          actor: { id: admin.id, role: admin.role },
+          backupId,
+          confirmationPhrase: phraseFor(backupId),
+          adminPassword: password
+        });
+        assert.equal(r.ok, false);
+        if (!r.ok) assert.equal(r.code, "CONFIRMATION_INVALID");
+        assert.equal(oauthFactoryCalls, 0, "no OAuth client / token fetch");
+        assert.equal(await prisma.backup.count(), backupsBefore, "no Backup row inserted");
+        const audits = await fetchAuditsForOperation(prisma, r.operationId);
+        const actions = audits.map((a) => a.action);
+        assert.ok(actions.includes("backup.replication.restore.failure"));
+        assert.ok(!actions.includes("backup.replication.restore.request"));
+        assert.ok(!actions.includes("backup.replication.download.start"));
+        const blob = JSON.stringify(audits);
+        assert.ok(!blob.includes(password), "password never audited");
+      } finally {
+        _setOAuth2ClientFactoryForTesting(null);
+        await prisma.$disconnect();
+      }
+    });
+  }
 
   test("INVALID_INPUT rejects empty confirmation phrase", async () => {
     setDriveEnabledWithCanaryEnv();

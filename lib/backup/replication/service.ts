@@ -41,7 +41,9 @@ import { promises as fs } from "node:fs";
 import { prisma } from "@/lib/db";
 import { canWithOverrides, type Permission } from "@/lib/admin/rbac";
 import { audit } from "@/lib/admin/audit";
+import { verifyPassword } from "@/lib/admin/password";
 import { loadBackupStorageDir } from "@/lib/backup/config";
+import { timingSafeStringEquals } from "@/lib/backup/crypto";
 
 import {
   assertGoogleDriveEnabled,
@@ -167,6 +169,46 @@ async function assertReplicationPermission(
       "UNAUTHORIZED",
       PUBLIC_MESSAGE.UNAUTHORIZED,
       `actor=${actor.id} role=${actor.role} needed=${perm}`
+    );
+  }
+}
+
+// ─── Remote-restore re-authentication pre-flight ──────────────────────────
+
+/**
+ * Same checks as `runRestore` steps 3–5 (active actor row, no role drift,
+ * confirmation phrase + password re-auth), run before any Drive I/O.
+ * Phrase and password are both evaluated unconditionally so a wrong
+ * phrase is not distinguishable from a wrong password by timing.
+ */
+async function assertRestoreReauth(
+  actor: Actor,
+  backupId: string,
+  confirmationPhrase: string,
+  adminPassword: string
+): Promise<void> {
+  const actorRow = await prisma.adminUser.findUnique({
+    where: { id: actor.id },
+    select: { role: true, passwordHash: true, status: true }
+  });
+  if (!actorRow || actorRow.status !== "ACTIVE" || actorRow.role !== actor.role) {
+    throw new ReplicationServiceError(
+      "UNAUTHORIZED",
+      PUBLIC_MESSAGE.UNAUTHORIZED,
+      "actor row missing, inactive, or role drift"
+    );
+  }
+  const { restoreConfirmationPhrase } = await import("@/lib/backup/restore");
+  const phraseOk = timingSafeStringEquals(
+    confirmationPhrase,
+    restoreConfirmationPhrase(backupId)
+  );
+  const passwordOk = verifyPassword(adminPassword, actorRow.passwordHash);
+  if (!(phraseOk && passwordOk)) {
+    throw new ReplicationServiceError(
+      "CONFIRMATION_INVALID",
+      PUBLIC_MESSAGE.CONFIRMATION_INVALID,
+      phraseOk ? "password mismatch" : "phrase mismatch"
     );
   }
 }
@@ -542,6 +584,12 @@ export async function restoreFromDriveService(input: {
         );
       }
       const { backupId, confirmationPhrase, adminPassword } = parsed.data;
+
+      // Re-authenticate BEFORE any Drive I/O, file promotion, or Backup
+      // row insert. `runRestore` repeats this check (defence in depth),
+      // but by then the download has already happened — a stolen session
+      // without the password must not be able to trigger it.
+      await assertRestoreReauth(input.actor, backupId, confirmationPhrase, adminPassword);
 
       await assertDriveReady();
 
