@@ -59,6 +59,7 @@ import {
   ResumableUploadHttpError,
   alignChunkBytesDown,
   initResumableSession,
+  isTrustedUploadSessionUri,
   putChunk,
   queryUploadOffset,
   type PutChunkResult
@@ -655,8 +656,9 @@ async function uploadBin(
   let localMd5: string | null = null;
 
   if (
-    ctx.existingSessionUri !== null &&
-    ctx.existingSessionUri.startsWith("https://") &&
+    // A stored URI that fails the host check (e.g. a tampered row) is
+    // ignored and a fresh session is initialised instead.
+    isTrustedUploadSessionUri(ctx.existingSessionUri) &&
     ctx.existingSessionExpiresAt !== null &&
     ctx.existingSessionExpiresAt.getTime() > deps.now().getTime()
   ) {
