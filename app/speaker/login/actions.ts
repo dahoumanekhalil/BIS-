@@ -9,9 +9,18 @@ import {
   clearSessionCookie,
   invalidateSession
 } from "@/lib/admin/auth";
-import { verifyPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
-import { AdminStatus } from "@prisma/client";
+import { verifyAdminLogin } from "@/lib/admin/login-service";
+import { THROTTLED_MESSAGE } from "@/lib/rate-limit";
+import { clientIp } from "@/lib/client-ip";
+
+// Speaker portal login. Speakers authenticate with AdminUser credentials,
+// so this MUST go through the same hardened `verifyAdminLogin` as the
+// admin login (IP + email throttle shared with /admin/login, DUMMY_HASH
+// timing equalisation, one generic message). `requireSpeaker` makes a
+// valid password on a non-speaker account indistinguishable from a wrong
+// one — previously a distinct message revealed that the password was
+// right, and no attempt was throttled.
 
 export type SpeakerLoginState =
   | { status: "idle" }
@@ -22,47 +31,36 @@ const GENERIC_ERROR = {
   message: "Identifiants invalides."
 };
 
+const THROTTLED = {
+  status: "error" as const,
+  message: THROTTLED_MESSAGE
+};
+
 export async function speakerLogin(
   _prev: SpeakerLoginState,
   formData: FormData
 ): Promise<SpeakerLoginState> {
-  const email = String(formData.get("email") ?? "").trim().toLowerCase();
+  const email = String(formData.get("email") ?? "");
   const password = String(formData.get("password") ?? "");
 
-  if (!email || !password) {
-    return { status: "error", message: "Email et mot de passe requis." };
+  const ip = await clientIp();
+  const outcome = await verifyAdminLogin({ email, password, ip, requireSpeaker: true });
+  if (outcome.ok === false) {
+    return outcome.kind === "THROTTLED" ? THROTTLED : GENERIC_ERROR;
   }
+  if (outcome.speakerId === undefined) return GENERIC_ERROR; // unreachable with requireSpeaker
 
-  // Find admin user by email
-  const user = await prisma.adminUser.findUnique({ where: { email } });
-  if (!user) return GENERIC_ERROR;
-  if (user.status !== AdminStatus.ACTIVE) return GENERIC_ERROR;
-  if (!verifyPassword(password, user.passwordHash)) return GENERIC_ERROR;
-
-  // Check if this user is linked to a speaker
-  const speaker = await prisma.speaker.findFirst({
-    where: { adminUserId: user.id },
-    select: { id: true }
-  });
-
-  if (!speaker) {
-    return {
-      status: "error",
-      message: "Ce compte n'est pas associé à un intervenant."
-    };
-  }
-
-  const token = await createSession(user.id);
+  const token = await createSession(outcome.userId);
   await setSessionCookie(token);
   await prisma.adminUser.update({
-    where: { id: user.id },
+    where: { id: outcome.userId },
     data: { lastLoginAt: new Date() }
   });
   await audit({
-    userId: user.id,
+    userId: outcome.userId,
     action: "speaker.login",
     entity: "Speaker",
-    entityId: speaker.id
+    entityId: outcome.speakerId
   });
 
   redirect("/speaker/dashboard");

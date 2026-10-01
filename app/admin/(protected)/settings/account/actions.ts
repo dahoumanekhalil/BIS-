@@ -57,7 +57,8 @@ const passwordSchema = z
   .object({
     currentPassword: z
       .string()
-      .min(1, "Mot de passe actuel requis."),
+      .min(1, "Mot de passe actuel requis.")
+      .max(1024, "Mot de passe trop long."),
     newPassword: z
       .string()
       .min(MIN_PASSWORD_LEN, `Le nouveau mot de passe doit contenir au moins ${MIN_PASSWORD_LEN} caractères.`)

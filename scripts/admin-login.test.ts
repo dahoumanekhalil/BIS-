@@ -501,3 +501,73 @@ describe("admin-login code discipline (structural)", () => {
     );
   });
 });
+
+// ─── Speaker portal (requireSpeaker) ────────────────────────────────────
+//
+// Regression for the security review HIGH: app/speaker/login verified
+// AdminUser passwords with no throttle and answered a distinct message
+// when the password was right but the account was not a speaker.
+
+describe("verifyAdminLogin — requireSpeaker (speaker portal)", () => {
+  async function withAccount(
+    linkSpeaker: boolean,
+    fn: (a: { email: string; password: string; userId: string; speakerId: string | null }) => Promise<void>
+  ) {
+    const suffix = randomBytes(4).toString("hex");
+    const email = `speaker-login-${suffix}@bis.dz`;
+    const password = "speaker-portal-password";
+    const user = await prisma.adminUser.create({
+      data: { email, name: "Speaker Login Test", passwordHash: hashPassword(password), role: AdminRole.VIEWER, status: AdminStatus.ACTIVE }
+    });
+    let speakerId: string | null = null;
+    const event = linkSpeaker ? await prisma.event.findFirst({ select: { id: true } }) : null;
+    if (linkSpeaker) {
+      assert.ok(event, "fixture requires an existing Event row");
+      const sp = await prisma.speaker.create({
+        data: { eventId: event!.id, slug: `speaker-login-${suffix}`, fullName: "Speaker Login", title: "T", organization: "O", adminUserId: user.id },
+        select: { id: true }
+      });
+      speakerId = sp.id;
+    }
+    try {
+      await fn({ email, password, userId: user.id, speakerId });
+    } finally {
+      if (speakerId) await prisma.speaker.delete({ where: { id: speakerId } }).catch(() => undefined);
+      await prisma.adminUser.delete({ where: { id: user.id } }).catch(() => undefined);
+    }
+  }
+
+  test("correct password on a NON-speaker account is indistinguishable from a wrong one", async () => {
+    await withAccount(false, async ({ email, password }) => {
+      const right = await verifyAdminLogin({ email, password, ip: null, requireSpeaker: true });
+      const wrong = await verifyAdminLogin({ email, password: "wrong-password-x", ip: null, requireSpeaker: true });
+      assert.deepEqual(right, { ok: false, kind: "INVALID_CREDENTIALS" });
+      assert.deepEqual(wrong, right);
+    });
+  });
+
+  test("a correct non-speaker password does NOT reset the throttle (no budget oracle)", async () => {
+    await withAccount(false, async ({ email, password }) => {
+      await burnEmail(email, 7);
+      const eighth = await verifyAdminLogin({ email, password, ip: null, requireSpeaker: true });
+      assert.equal(eighth.ok, false);
+      const ninth = await verifyAdminLogin({ email, password, ip: null, requireSpeaker: true });
+      assert.deepEqual(ninth, { ok: false, kind: "THROTTLED" });
+    });
+  });
+
+  test("speaker-linked account → ok with speakerId", async () => {
+    await withAccount(true, async ({ email, password, userId, speakerId }) => {
+      const r = await verifyAdminLogin({ email, password, ip: null, requireSpeaker: true });
+      assert.deepEqual(r, { ok: true, userId, speakerId });
+    });
+  });
+
+  test("speaker login is throttled (previously unlimited)", async () => {
+    await withAccount(true, async ({ email, password }) => {
+      await burnEmail(email, 8);
+      const r = await verifyAdminLogin({ email, password, ip: null, requireSpeaker: true });
+      assert.deepEqual(r, { ok: false, kind: "THROTTLED" });
+    });
+  });
+});

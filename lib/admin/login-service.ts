@@ -49,7 +49,9 @@ const ADMIN_LOGIN_FAILS_PER_EMAIL = 8;
 const ADMIN_LOGIN_FAILS_PER_IP = 20;
 
 export type AdminLoginOutcome =
-  | { ok: true; userId: string }
+  // `speakerId` is present only when `requireSpeaker` was requested, so
+  // the admin-login outcome stays minimal ({ ok, userId }).
+  | { ok: true; userId: string; speakerId?: string }
   | {
       ok: false;
       // Callers map both INVALID_INPUT and INVALID_CREDENTIALS to the
@@ -65,6 +67,15 @@ export async function verifyAdminLogin(input: {
   // disabled for this attempt rather than funnelled into a global
   // "unknown" bucket (matches the attendee-side policy).
   ip: string | null;
+  /**
+   * Speaker portal: the account must also be linked to a Speaker. The
+   * link is fetched in the SAME query as the user (constant DB work on
+   * every branch) and a missing link goes through the same uniform
+   * `rejected()` path BEFORE the counter reset — so neither the message,
+   * the latency, nor the throttle budget reveals that the password was
+   * right for a non-speaker admin.
+   */
+  requireSpeaker?: boolean;
 }): Promise<AdminLoginOutcome> {
   const email = input.email.trim().toLowerCase();
   const password = input.password;
@@ -99,7 +110,12 @@ export async function verifyAdminLogin(input: {
 
   const user = await prisma.adminUser.findUnique({
     where: { email },
-    select: { id: true, passwordHash: true, status: true }
+    select: {
+      id: true,
+      passwordHash: true,
+      status: true,
+      speaker: { select: { id: true } }
+    }
   });
 
   // Timing equalisation: every failure branch runs verifyPassword
@@ -121,10 +137,16 @@ export async function verifyAdminLogin(input: {
   if (!verifyPassword(password, user.passwordHash)) {
     return rejected();
   }
+  if (input.requireSpeaker === true && user.speaker === null) {
+    return rejected();
+  }
 
   // Success — clear the per-email counter so an admin who mistyped
   // their password a few times and then succeeded is not left
   // one-attempt-from-lockout.
   reset(emailKey);
+  if (input.requireSpeaker === true && user.speaker !== null) {
+    return { ok: true, userId: user.id, speakerId: user.speaker.id };
+  }
   return { ok: true, userId: user.id };
 }
