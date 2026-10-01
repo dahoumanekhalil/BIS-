@@ -49,13 +49,23 @@ async function main(): Promise<void> {
     const newPassword = randomBytes(24).toString("base64url");
     const newHash = hashPassword(newPassword);
 
-    // Hash update + session revocation are one atomic DB change.
+    // Hash update + session revocation + audit row are one atomic DB change.
+    const sessionCount = await prisma.adminSession.count({ where: { userId: operator.id } });
     const [, revoked] = await prisma.$transaction([
       prisma.adminUser.update({
         where: { id: operator.id },
         data: { passwordHash: newHash }
       }),
-      prisma.adminSession.deleteMany({ where: { userId: operator.id } })
+      prisma.adminSession.deleteMany({ where: { userId: operator.id } }),
+      prisma.auditLog.create({
+        data: {
+          userId: operator.id,
+          action: "admin.password.rotate",
+          entity: "AdminUser",
+          entityId: operator.id,
+          meta: { tool: "dr-nonprod-rotate-operator-password", sessionsRevoked: sessionCount }
+        }
+      })
     ]);
 
     await fs.writeFile(PASSWORD_FILE, newPassword + "\n", "utf8");

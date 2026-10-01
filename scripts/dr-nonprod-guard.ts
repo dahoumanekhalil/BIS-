@@ -11,6 +11,15 @@ import type { PrismaClient } from "@prisma/client";
 export const DR_DATABASE_NAME = "getplus_summit_2026_dr";
 export const DR_DATABASE_PORT = "5433";
 const DR_DATABASE_HOSTS = new Set(["127.0.0.1", "localhost"]);
+const DR_ALLOWED_QUERY_KEYS = new Set([
+  "schema",
+  "connection_limit",
+  "pool_timeout",
+  "connect_timeout",
+  "socket_timeout",
+  "sslmode",
+  "application_name"
+]);
 
 function refuse(reason: string): never {
   process.stderr.write(`Refusing to run: DATABASE_URL is not the DR-NONPROD target (${reason}).\n`);
@@ -34,6 +43,12 @@ export function assertDrDatabaseTarget(client?: PrismaClient): void | Promise<vo
   if (!DR_DATABASE_HOSTS.has(url.hostname)) refuse("host is not loopback");
   if (url.port !== DR_DATABASE_PORT) refuse("port is not the DR port");
   if (url.pathname.replace(/^\//, "") !== DR_DATABASE_NAME) refuse("database name is not the DR database");
+  // Query parameters can override connection targets (e.g. `host=`,
+  // `port=`, `dbname=` in libpq-style URLs), so only a closed set of
+  // harmless tuning keys is accepted.
+  for (const key of url.searchParams.keys()) {
+    if (!DR_ALLOWED_QUERY_KEYS.has(key)) refuse(`query parameter '${key}' is not allowed`);
+  }
   if (!client) return;
   return client
     .$queryRaw<Array<{ db: string }>>`SELECT current_database() AS db`

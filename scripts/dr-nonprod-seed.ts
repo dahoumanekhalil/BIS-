@@ -213,7 +213,7 @@ async function main(): Promise<void> {
     // Dump the operator's clear-text password ONCE to a protected local file
     // outside the repo. Only ever written when we create the operator row.
     // NOTE: `mode: 0o600` is ignored on Windows — protection there comes from
-    // the hardened, inheritance-protected ACL on C:is-dr-nonprod (SYSTEM,
+    // the hardened, inheritance-protected ACL on C:\bis-dr-nonprod (SYSTEM,
     // Administrators, owner only), which new files inherit.
     if (!existingAdmin) {
       await fs.writeFile(
