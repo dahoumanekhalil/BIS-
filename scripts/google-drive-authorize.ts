@@ -24,8 +24,9 @@
 //   * Bound to `127.0.0.1` only. Never `0.0.0.0`, never a public
 //     hostname. The listener accepts exactly one request on
 //     `/oauth2callback` before shutting down.
-//   * Callback state is a 32-byte random token validated at
-//     request time; a mismatch immediately aborts.
+//   * Callback state is a 24-byte (192-bit) CSPRNG token, base64url-
+//     encoded, validated at request time; a mismatch immediately aborts.
+//     (The PKCE code verifier is a separate 32-byte random value.)
 
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
