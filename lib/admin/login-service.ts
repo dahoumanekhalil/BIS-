@@ -2,7 +2,7 @@ import "server-only";
 
 import { AdminStatus } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { verifyPassword } from "@/lib/admin/password";
+import { MAX_ADMIN_PASSWORD_LEN, verifyPassword } from "@/lib/admin/password";
 import {
   DUMMY_HASH,
   isBlocked,
@@ -82,9 +82,10 @@ export async function verifyAdminLogin(input: {
 
   // Reject empty input BEFORE hitting the rate-limit or the DB. This
   // is a validation error, not a credential-guessing attempt.
-  // Length cap matches every other admin password surface (re-auth and
-  // restore cap at 1024) — bounds the scrypt input from a hostile client.
-  if (!email || !password || password.length > 1024) {
+  // Shared cap (MAX_ADMIN_PASSWORD_LEN) — bounds the scrypt input from a
+  // hostile client. No real password can exceed it, so not recording a
+  // failure here costs nothing (same as the empty-input branch).
+  if (!email || !password || password.length > MAX_ADMIN_PASSWORD_LEN) {
     return { ok: false, kind: "INVALID_INPUT" };
   }
 

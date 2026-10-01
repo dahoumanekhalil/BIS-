@@ -3,12 +3,9 @@
 import { revalidatePath } from "next/cache";
 import { AdminRole, AdminStatus } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import {
-  readSessionToken,
-  requirePermission,
-  revokeOtherAdminSessions
-} from "@/lib/admin/auth";
-import { hashPassword } from "@/lib/admin/password";
+import { readSessionToken, requirePermission } from "@/lib/admin/auth";
+import { hashPassword, MAX_ADMIN_PASSWORD_LEN } from "@/lib/admin/password";
+import { updateAdminUserRevokingSessions } from "@/lib/admin/password-reset";
 import { audit } from "@/lib/admin/audit";
 
 export type UpdateUserResult =
@@ -68,22 +65,28 @@ export async function updateUser(formData: FormData): Promise<UpdateUserResult> 
     if (password.length < 6) {
       return { status: "error", message: "Le mot de passe doit contenir au moins 6 caractères." };
     }
-    if (password.length > 1024) {
+    if (password.length > MAX_ADMIN_PASSWORD_LEN) {
       return { status: "error", message: "Mot de passe trop long." };
     }
     updateData.passwordHash = hashPassword(password);
   }
 
-  await prisma.adminUser.update({ where: { id }, data: updateData });
-
   // A password reset must also end the account's existing sessions —
   // otherwise a stolen session survives the reset that was meant to
-  // evict it. The acting admin's own current session is kept when they
-  // edit their own row (the helper excludes only that token).
+  // evict it. Update + revocation are ONE transaction (errors propagate,
+  // so a failed revocation can never be reported as success). The acting
+  // admin's own current session is kept when they edit their own row.
   const passwordChanged = password.length > 0;
-  const sessionsRevoked = passwordChanged
-    ? await revokeOtherAdminSessions(id, await readSessionToken())
-    : 0;
+  let sessionsRevoked = 0;
+  if (passwordChanged) {
+    sessionsRevoked = await updateAdminUserRevokingSessions(
+      id,
+      updateData,
+      await readSessionToken()
+    );
+  } else {
+    await prisma.adminUser.update({ where: { id }, data: updateData });
+  }
 
   await audit({
     userId: admin.user.id,

@@ -24,6 +24,7 @@
     "test:main-entrance": "node --conditions=react-server --import tsx --test scripts/main-entrance.test.ts",
     "test:room": "node --conditions=react-server --import tsx --test scripts/room.test.ts",
     "test:admin-login": "node --conditions=react-server --import tsx --test scripts/admin-login.test.ts",
+    "test:admin-password-reset": "node --conditions=react-server --import tsx --test scripts/admin-password-reset.test.ts",
     "test:admin-session": "node --conditions=react-server --import tsx --test scripts/admin-session.test.ts",
     "test:admin-scan": "node --conditions=react-server --import tsx --test scripts/admin-scan.test.ts",
     "test:admin-spaces": "node --conditions=react-server --import tsx --test scripts/admin-spaces.test.ts",

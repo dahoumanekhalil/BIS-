@@ -41,7 +41,7 @@ import { promises as fs } from "node:fs";
 import { prisma } from "@/lib/db";
 import { canWithOverrides, type Permission } from "@/lib/admin/rbac";
 import { audit } from "@/lib/admin/audit";
-import { verifyPassword } from "@/lib/admin/password";
+import { MAX_ADMIN_PASSWORD_LEN, verifyPassword } from "@/lib/admin/password";
 import { isBlocked, record, reset } from "@/lib/rate-limit";
 import { loadBackupStorageDir } from "@/lib/backup/config";
 import { timingSafeStringEquals } from "@/lib/backup/crypto";
@@ -148,7 +148,7 @@ const verifyLevelSchema = z.enum(["METADATA", "FULL_SHA256"]);
 const restoreInputSchema = z.object({
   backupId: backupIdSchema,
   confirmationPhrase: z.string().min(1).max(200),
-  adminPassword: z.string().min(1).max(1024)
+  adminPassword: z.string().min(1).max(MAX_ADMIN_PASSWORD_LEN)
 });
 
 // ─── Permission helper ─────────────────────────────────────────────────────

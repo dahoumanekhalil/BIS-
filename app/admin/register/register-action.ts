@@ -3,7 +3,7 @@
 import { redirect } from "next/navigation";
 import { AdminRole, AdminStatus } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { hashPassword } from "@/lib/admin/password";
+import { hashPassword, MAX_ADMIN_PASSWORD_LEN } from "@/lib/admin/password";
 import { createSession, setSessionCookie } from "@/lib/admin/auth";
 import { audit } from "@/lib/admin/audit";
 
@@ -30,6 +30,9 @@ export async function adminRegister(
       status: "error",
       message: "Le mot de passe doit contenir au moins 6 caractères."
     };
+  }
+  if (password.length > MAX_ADMIN_PASSWORD_LEN) {
+    return { status: "error", message: "Mot de passe trop long." };
   }
 
   if (password !== passwordConfirm) {

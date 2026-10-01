@@ -7,7 +7,7 @@ import { AdminRole, Prisma, PrismaClient } from "@prisma/client";
 
 import { prisma } from "@/lib/db";
 import { canWithOverrides } from "@/lib/admin/rbac";
-import { verifyPassword } from "@/lib/admin/password";
+import { MAX_ADMIN_PASSWORD_LEN, verifyPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
 import {
   ADMIN_REAUTH_FAILS_PER_ACTOR,
@@ -280,7 +280,7 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
     if (
       typeof opts.adminPassword !== "string" ||
       opts.adminPassword.length === 0 ||
-      opts.adminPassword.length > 1024
+      opts.adminPassword.length > MAX_ADMIN_PASSWORD_LEN
     ) {
       throw new BackupRestoreError(
         "CONFIRMATION_INVALID",

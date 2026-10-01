@@ -575,7 +575,13 @@ describe("verifyAdminLogin — requireSpeaker (speaker portal)", () => {
 describe("verifyAdminLogin — password length cap", () => {
   test("password over 1024 chars → INVALID_INPUT without touching the throttle", async () => {
     const suffix = randomBytes(4).toString("hex");
-    const r = await verifyAdminLogin({ email: `cap-${suffix}@bis.dz`, password: "x".repeat(1025), ip: null });
-    assert.deepEqual(r, { ok: false, kind: "INVALID_INPUT" });
+    const email = `cap-${suffix}@bis.dz`;
+    // Well past the per-email limit (8) — none of these may be counted.
+    for (let i = 0; i < 12; i++) {
+      const r = await verifyAdminLogin({ email, password: "x".repeat(1025), ip: null });
+      assert.deepEqual(r, { ok: false, kind: "INVALID_INPUT" });
+    }
+    const normal = await verifyAdminLogin({ email, password: "normal-length-wrong", ip: null });
+    assert.deepEqual(normal, { ok: false, kind: "INVALID_CREDENTIALS" }, "bucket must still be empty");
   });
 });

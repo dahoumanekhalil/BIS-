@@ -9,7 +9,7 @@ import {
   requireAdmin,
   revokeOtherAdminSessions
 } from "@/lib/admin/auth";
-import { hashPassword, verifyPassword } from "@/lib/admin/password";
+import { hashPassword, MAX_ADMIN_PASSWORD_LEN, verifyPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
 import {
   ADMIN_REAUTH_FAILS_PER_ACTOR,
@@ -58,7 +58,7 @@ const passwordSchema = z
     currentPassword: z
       .string()
       .min(1, "Mot de passe actuel requis.")
-      .max(1024, "Mot de passe trop long."),
+      .max(MAX_ADMIN_PASSWORD_LEN, "Mot de passe trop long."),
     newPassword: z
       .string()
       .min(MIN_PASSWORD_LEN, `Le nouveau mot de passe doit contenir au moins ${MIN_PASSWORD_LEN} caractères.`)
