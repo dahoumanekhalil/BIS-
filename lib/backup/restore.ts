@@ -9,6 +9,7 @@ import { prisma } from "@/lib/db";
 import { canWithOverrides } from "@/lib/admin/rbac";
 import { verifyPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
+import { isBlocked, record, reset } from "@/lib/rate-limit";
 
 import {
   loadBackupSubkeys,
@@ -101,6 +102,7 @@ export type RestoreFailureCode =
   | "INVALID_INPUT"
   | "NOT_FOUND"
   | "CONFIRMATION_INVALID"
+  | "RATE_LIMITED"
   | "CONCURRENCY_CONFLICT"
   | "VERIFICATION_FAILED"
   | "SCHEMA_INCOMPATIBLE"
@@ -139,6 +141,7 @@ const PUBLIC_MESSAGE: Record<RestoreFailureCode | "OK", string> = {
   INVALID_INPUT: "Entrée invalide.",
   NOT_FOUND: "Sauvegarde introuvable.",
   CONFIRMATION_INVALID: "Confirmation ou mot de passe invalide.",
+  RATE_LIMITED: "Trop de tentatives — veuillez réessayer plus tard.",
   CONCURRENCY_CONFLICT:
     "Une autre opération de sauvegarde ou de restauration est déjà en cours.",
   VERIFICATION_FAILED:
@@ -208,6 +211,19 @@ function loadRestoreTimeoutMs(): number {
  */
 export function restoreConfirmationPhrase(backupId: string): string {
   return `RESTORE ${backupId.slice(0, 8)}`;
+}
+
+/**
+ * Failed restore re-authentications allowed per actor per rate-limit
+ * window (15 min, `lib/rate-limit`). One bucket is shared by the local
+ * restore and the remote-restore pre-flight so alternating between the
+ * two paths does not double the guess budget. Checked BEFORE scrypt, so
+ * a throttled actor cannot keep the event loop busy either.
+ */
+export const RESTORE_REAUTH_FAILS_PER_ACTOR = 5;
+
+export function restoreReauthRateKey(actorId: string): string {
+  return `backup-restore-reauth:actor:${actorId}`;
 }
 
 /**
@@ -286,6 +302,14 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
     // "wrong phrase" (fast, no scrypt) from "wrong password" (slow,
     // scrypt-bound) — protecting the (already RBAC-gated) endpoint
     // from a phrase-enumeration oracle.
+    const reauthKey = restoreReauthRateKey(actorRow.id);
+    if (isBlocked(reauthKey, RESTORE_REAUTH_FAILS_PER_ACTOR)) {
+      throw new BackupRestoreError(
+        "RATE_LIMITED",
+        PUBLIC_MESSAGE.RATE_LIMITED,
+        "restore re-auth throttled"
+      );
+    }
     const expectedPhrase = restoreConfirmationPhrase(opts.backupId);
     const phraseOk = timingSafeStringEquals(opts.confirmationPhrase, expectedPhrase);
     // ALWAYS run verifyPassword so scrypt cost is paid either way — this
@@ -294,12 +318,14 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
     // so its short-circuit does not leak information.
     const passwordOk = verifyPassword(opts.adminPassword, actorRow.passwordHash);
     if (!(phraseOk && passwordOk)) {
+      record(reauthKey);
       throw new BackupRestoreError(
         "CONFIRMATION_INVALID",
         PUBLIC_MESSAGE.CONFIRMATION_INVALID,
         phraseOk ? "password mismatch" : "phrase mismatch"
       );
     }
+    reset(reauthKey);
 
     // ── 6. FORCE FLAG GATE ──────────────────────────────────────────
     if (opts.force === true && actorRow.role !== "SUPER_ADMIN") {

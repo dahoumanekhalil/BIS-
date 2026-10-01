@@ -71,7 +71,9 @@ export async function requireReplicationPermission(
     // later, in the service) — only record it when it is a well-formed id.
     entityId:
       auditContext.entityId ??
-      (auditContext.backupId !== undefined && CUID_RE.test(auditContext.backupId)
+      // `typeof` first: server-action args are arbitrary serialisable
+      // values and `RegExp.test` stringifies, so ["c…"] would pass.
+      (typeof auditContext.backupId === "string" && CUID_RE.test(auditContext.backupId)
         ? auditContext.backupId
         : undefined),
     meta: {

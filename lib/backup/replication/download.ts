@@ -286,10 +286,21 @@ export async function downloadDriveFile(
       sha256Hex: hash ? hash.digest("hex") : null
     };
   } finally {
-    await fh.close();
+    // Close before unlink (Windows cannot delete an open file). A close
+    // failure must neither skip the cleanup nor mask the original error;
+    // on the success path it is rethrown so a bad flush is never ignored.
+    let closeErr: unknown = null;
+    try {
+      await fh.close();
+    } catch (err) {
+      closeErr = err;
+    }
     if (!completed) {
       // Best-effort cleanup — never leave a partial file behind.
       await unlink(destPath).catch(() => undefined);
+    } else if (closeErr !== null) {
+      await unlink(destPath).catch(() => undefined);
+      throw closeErr;
     }
   }
 }

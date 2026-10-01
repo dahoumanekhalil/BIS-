@@ -42,6 +42,7 @@ import { prisma } from "@/lib/db";
 import { canWithOverrides, type Permission } from "@/lib/admin/rbac";
 import { audit } from "@/lib/admin/audit";
 import { verifyPassword } from "@/lib/admin/password";
+import { isBlocked, record, reset } from "@/lib/rate-limit";
 import { loadBackupStorageDir } from "@/lib/backup/config";
 import { timingSafeStringEquals } from "@/lib/backup/crypto";
 
@@ -98,6 +99,7 @@ export type ReplicationServiceErrorCode =
   | "CONFIGURATION_ERROR"
   | "REPLICATION_ERROR"
   | "CONFIRMATION_INVALID"
+  | "RATE_LIMITED"
   | "INTERNAL";
 
 export type ReplicationServiceResult<T> =
@@ -122,6 +124,7 @@ class ReplicationServiceError extends Error {
 
 const PUBLIC_MESSAGE: Record<ReplicationServiceErrorCode, string> = {
   UNAUTHORIZED: "Permission refusée.",
+  RATE_LIMITED: "Trop de tentatives — veuillez réessayer plus tard.",
   INVALID_INPUT: "Entrée invalide.",
   NOT_FOUND: "Réplication introuvable pour cette sauvegarde.",
   STATE_CONFLICT:
@@ -182,6 +185,7 @@ async function assertReplicationPermission(
  * phrase is not distinguishable from a wrong password by timing.
  */
 async function assertRestoreReauth(
+  operationId: string,
   actor: Actor,
   backupId: string,
   confirmationPhrase: string,
@@ -198,19 +202,54 @@ async function assertRestoreReauth(
       "actor row missing, inactive, or role drift"
     );
   }
-  const { restoreConfirmationPhrase } = await import("@/lib/backup/restore");
+  const {
+    restoreConfirmationPhrase,
+    restoreReauthRateKey,
+    RESTORE_REAUTH_FAILS_PER_ACTOR
+  } = await import("@/lib/backup/restore");
+  // Same per-actor bucket as `runRestore`; checked before scrypt.
+  const reauthKey = restoreReauthRateKey(actor.id);
+  if (isBlocked(reauthKey, RESTORE_REAUTH_FAILS_PER_ACTOR)) {
+    await audit({
+      userId: actor.id,
+      action: "backup.replication.restore.reauth_failed",
+      entity: "Backup",
+      entityId: backupId,
+      meta: { operationId, backupId, reason: "rate_limited" }
+    });
+    throw new ReplicationServiceError(
+      "RATE_LIMITED",
+      PUBLIC_MESSAGE.RATE_LIMITED,
+      "restore re-auth throttled"
+    );
+  }
   const phraseOk = timingSafeStringEquals(
     confirmationPhrase,
     restoreConfirmationPhrase(backupId)
   );
   const passwordOk = verifyPassword(adminPassword, actorRow.passwordHash);
   if (!(phraseOk && passwordOk)) {
+    record(reauthKey);
+    // Correlatable to the target backup (the generic `.failure` row
+    // written by runOrCatch carries no backupId). Categorical reason only.
+    await audit({
+      userId: actor.id,
+      action: "backup.replication.restore.reauth_failed",
+      entity: "Backup",
+      entityId: backupId,
+      meta: {
+        operationId,
+        backupId,
+        reason: phraseOk ? "password_mismatch" : "phrase_mismatch"
+      }
+    });
     throw new ReplicationServiceError(
       "CONFIRMATION_INVALID",
       PUBLIC_MESSAGE.CONFIRMATION_INVALID,
       phraseOk ? "password mismatch" : "phrase mismatch"
     );
   }
+  reset(reauthKey);
 }
 
 // ─── Fail-closed configuration gate (§Q.3) ────────────────────────────────
@@ -589,7 +628,7 @@ export async function restoreFromDriveService(input: {
       // row insert. `runRestore` repeats this check (defence in depth),
       // but by then the download has already happened — a stolen session
       // without the password must not be able to trigger it.
-      await assertRestoreReauth(input.actor, backupId, confirmationPhrase, adminPassword);
+      await assertRestoreReauth(operationId, input.actor, backupId, confirmationPhrase, adminPassword);
 
       await assertDriveReady();
 

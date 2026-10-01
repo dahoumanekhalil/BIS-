@@ -696,6 +696,43 @@ describe("restoreFromDriveService — two-key gate", () => {
     });
   }
 
+  test("re-auth failures are throttled per actor and audited against the backup", async () => {
+    setDriveEnabledWithCanaryEnv();
+    let oauthFactoryCalls = 0;
+    _setOAuth2ClientFactoryForTesting(() => {
+      oauthFactoryCalls += 1;
+      throw new Error("Drive must not be contacted");
+    });
+    const prisma = await makePrisma();
+    try {
+      const admin = await seedAdmin(prisma, "SUPER_ADMIN");
+      const { backupId } = await seedBackupWithReplication(prisma);
+      const actor = { id: admin.id, role: admin.role };
+      const phrase = "RESTORE " + backupId.slice(0, 8);
+      for (let i = 0; i < 5; i++) {
+        const r = await restoreFromDriveService({ actor, backupId, confirmationPhrase: phrase, adminPassword: "wrong-" + i });
+        assert.equal(r.ok, false);
+        if (!r.ok) assert.equal(r.code, "CONFIRMATION_INVALID");
+        const audits = await fetchAuditsForOperation(prisma, r.operationId);
+        const reauth = audits.find((a) => a.action === "backup.replication.restore.reauth_failed");
+        assert.ok(reauth, "reauth_failed audit row written");
+        assert.equal(reauth!.entityId, backupId, "correlatable to the target backup");
+        assert.equal((reauth!.meta as { reason?: string }).reason, "password_mismatch");
+        assert.ok(!JSON.stringify(audits).includes("wrong-" + i), "password never audited");
+      }
+      // 6th attempt with the CORRECT password is still refused (throttled before scrypt).
+      const blocked = await restoreFromDriveService({ actor, backupId, confirmationPhrase: phrase, adminPassword: "test-only-do-not-use" });
+      assert.equal(blocked.ok, false);
+      if (!blocked.ok) assert.equal(blocked.code, "RATE_LIMITED");
+      const audits = await fetchAuditsForOperation(prisma, blocked.operationId);
+      assert.ok(audits.some((a) => a.action === "backup.replication.restore.reauth_failed" && (a.meta as { reason?: string }).reason === "rate_limited"));
+      assert.equal(oauthFactoryCalls, 0, "no Drive I/O at any point");
+    } finally {
+      _setOAuth2ClientFactoryForTesting(null);
+      await prisma.$disconnect();
+    }
+  });
+
   test("INVALID_INPUT rejects empty confirmation phrase", async () => {
     setDriveEnabledWithCanaryEnv();
     const prisma = await makePrisma();
