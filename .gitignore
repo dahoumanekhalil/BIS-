@@ -17,3 +17,6 @@ tsconfig.tsbuildinfo
 # repository automatically.
 docs/
 certificates
+# Encrypted backup artefacts (dev BACKUP_STORAGE_DIR may point here).
+# Backups must never be committed, even encrypted.
+/backups/
