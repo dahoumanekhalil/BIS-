@@ -25,7 +25,9 @@
 import { describe, test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -50,10 +52,11 @@ import {
   remoteBinFileName,
   remoteManifestFileName
 } from "../lib/backup/replication/uploader";
-import type {
-  HttpClient,
-  HttpRequest,
-  HttpResponse
+import {
+  defaultHttpClient,
+  type HttpClient,
+  type HttpRequest,
+  type HttpResponse
 } from "../lib/backup/replication/http";
 import {
   LABEL_FULL_SHA256_OK,
@@ -843,3 +846,109 @@ async function listStagingChildren(): Promise<string[]> {
     return [];
   }
 }
+
+// ─── downloadDriveFile — REAL defaultHttpClient, loopback server ──────────
+//
+// Regression for the security-review MEDIUM finding: `defaultHttpClient`
+// used `fetch(...).arrayBuffer()`, buffering the whole remote object in
+// memory BEFORE the Content-Length / ceiling checks ran. These tests use
+// the production client (no fake) against a 127.0.0.1 server; only the
+// URL is rewritten from googleapis.com to the loopback server.
+
+describe("downloadDriveFile — real defaultHttpClient streaming (loopback)", () => {
+  type Handler = (res: import("node:http").ServerResponse, track: { sent: number; closed: boolean }) => void;
+  async function withServer<T>(handler: Handler, fn: (http: HttpClient, track: { sent: number; closed: boolean }) => Promise<T>): Promise<T> {
+    const track = { sent: 0, closed: false };
+    const server: Server = createServer((_req, res) => {
+      res.on("close", () => { track.closed = true; });
+      handler(res, track);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const { port } = server.address() as AddressInfo;
+    const real = defaultHttpClient();
+    const http: HttpClient = (req) => real({ ...req, url: `http://127.0.0.1:${port}/media` });
+    try {
+      return await fn(http, track);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  }
+  // Writes `total` bytes in 64 KiB chunks honouring back-pressure; stops
+  // as soon as the client goes away. `track.sent` = bytes accepted.
+  function pump(res: import("node:http").ServerResponse, track: { sent: number; closed: boolean }, total: number, fill = 0x41): void {
+    const chunk = Buffer.alloc(64 * 1024, fill);
+    const step = () => {
+      while (!track.closed && track.sent < total) {
+        const n = Math.min(chunk.length, total - track.sent);
+        track.sent += n;
+        if (!res.write(n === chunk.length ? chunk : chunk.subarray(0, n))) {
+          res.once("drain", step);
+          return;
+        }
+      }
+      if (!track.closed) res.end();
+    };
+    step();
+  }
+  const exists = (p: string) => stat(p).then(() => true, () => false);
+
+  test("200 body is streamed to disk; size + SHA-256 correct", async () => {
+    const total = 3 * 1024 * 1024 + 123;
+    await withServer((res, t) => { res.writeHead(200); pump(res, t, total, 0x5a); }, async (http) => {
+      const dl = await downloadDriveFile({
+        http, accessToken: ACCESS_TOKEN, fileId: "safeid123", stagingRoot,
+        fileName: "stream-ok.bin", maxBytes: BigInt(8 * 1024 * 1024), computeSha256: true, timeoutMs: 30_000
+      });
+      assert.equal(dl.bytesWritten, BigInt(total));
+      const expected = sha256(Buffer.alloc(total, 0x5a));
+      assert.equal(dl.sha256Hex, expected);
+      assert.equal(sha256(await readFile(dl.absolutePath)), expected);
+    });
+  });
+
+  test("advertised Content-Length above ceiling → refused before the body is read; no partial file", async () => {
+    const total = 16 * 1024 * 1024;
+    await withServer((res, t) => { res.writeHead(200, { "content-length": String(total) }); pump(res, t, total); }, async (http, track) => {
+      await assert.rejects(
+        downloadDriveFile({
+          http, accessToken: ACCESS_TOKEN, fileId: "safeid123", stagingRoot,
+          fileName: "advertised-big.bin", maxBytes: BigInt(1024 * 1024), computeSha256: true, timeoutMs: 30_000
+        }),
+        /REMOTE_SIZE_MISMATCH/
+      );
+      assert.equal(await exists(path.join(stagingRoot, "advertised-big.bin")), false);
+      assert.ok(track.sent < total, `server must not have delivered the whole body (sent ${track.sent})`);
+    });
+  });
+
+  test("no Content-Length, body far above ceiling → aborted early; no partial file", async () => {
+    const total = 64 * 1024 * 1024;
+    const cap = 1024 * 1024;
+    await withServer((res, t) => { res.writeHead(200); pump(res, t, total); }, async (http, track) => {
+      await assert.rejects(
+        downloadDriveFile({
+          http, accessToken: ACCESS_TOKEN, fileId: "safeid123", stagingRoot,
+          fileName: "chunked-big.bin", maxBytes: BigInt(cap), computeSha256: true, timeoutMs: 30_000
+        }),
+        /REMOTE_SIZE_MISMATCH/
+      );
+      assert.equal(await exists(path.join(stagingRoot, "chunked-big.bin")), false);
+      // Socket buffers may absorb a few MiB after the abort, never the bulk.
+      assert.ok(track.sent < total / 2, `reading must stop near the ceiling (server sent ${track.sent} of ${total})`);
+    });
+  });
+
+  test("non-200 → classified error, body never written, no partial file", async () => {
+    await withServer((res) => { res.writeHead(500, { "content-type": "application/json" }); res.end('{"error":"leak-me-not"}'); }, async (http) => {
+      await assert.rejects(
+        downloadDriveFile({
+          http, accessToken: ACCESS_TOKEN, fileId: "safeid123", stagingRoot,
+          fileName: "server-error.bin", maxBytes: MAX_BIN_BYTES, computeSha256: false, timeoutMs: 30_000
+        }),
+        (err: unknown) => err instanceof Error && !err.message.includes("leak-me-not")
+      );
+      assert.equal(await exists(path.join(stagingRoot, "server-error.bin")), false);
+    });
+  });
+});

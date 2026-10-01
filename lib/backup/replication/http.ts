@@ -24,6 +24,18 @@ export type HttpRequest = {
   headers: Record<string, string>;
   body?: Buffer | string;
   timeoutMs: number;
+  /**
+   * Streaming sink for large media downloads. When set, a 200 response
+   * body is delivered chunk-by-chunk to `write` instead of being
+   * buffered in memory, and `HttpResponse.body` is empty. Reading stops
+   * (and the body is cancelled) as soon as the advertised
+   * `Content-Length` or the running byte count exceeds `maxBytes`.
+   * Non-200 bodies are discarded unread.
+   */
+  sink?: {
+    maxBytes: bigint;
+    write: (chunk: Buffer) => Promise<void>;
+  };
 };
 
 export type HttpResponse = {
@@ -31,6 +43,10 @@ export type HttpResponse = {
   /** Lower-cased header names. */
   headers: Record<string, string>;
   body: Buffer;
+  /** Set only when `req.sink` was honoured: bytes delivered to the sink. */
+  streamedBytes?: bigint;
+  /** True when streaming stopped because the body exceeded `sink.maxBytes`. */
+  sizeLimitExceeded?: boolean;
 };
 
 export type HttpClient = (req: HttpRequest) => Promise<HttpResponse>;
@@ -70,14 +86,68 @@ export function defaultHttpClient(): HttpClient {
         body: body as unknown as BodyInit | undefined,
         signal: ctrl.signal
       });
-      const buf = Buffer.from(await resp.arrayBuffer());
       const headers: Record<string, string> = {};
       resp.headers.forEach((value, key) => {
         headers[key.toLowerCase()] = value;
       });
+      if (req.sink) {
+        return await streamToSink(resp, headers, req.sink);
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
       return { status: resp.status, headers, body: buf };
     } finally {
       clearTimeout(timer);
     }
   };
+}
+
+// Bounded streaming read for `req.sink`. Memory use is one chunk at a
+// time regardless of the remote object's size; the ceiling is enforced
+// against the advertised length first and the actual bytes second.
+async function streamToSink(
+  resp: Response,
+  headers: Record<string, string>,
+  sink: NonNullable<HttpRequest["sink"]>
+): Promise<HttpResponse> {
+  const empty = Buffer.alloc(0);
+  if (resp.status !== 200) {
+    await resp.body?.cancel().catch(() => undefined);
+    return { status: resp.status, headers, body: empty };
+  }
+  const advertised = headers["content-length"];
+  if (
+    typeof advertised === "string" &&
+    /^\d+$/.test(advertised) &&
+    BigInt(advertised) > sink.maxBytes
+  ) {
+    await resp.body?.cancel().catch(() => undefined);
+    return {
+      status: resp.status,
+      headers,
+      body: empty,
+      streamedBytes: 0n,
+      sizeLimitExceeded: true
+    };
+  }
+  let streamed = 0n;
+  if (resp.body) {
+    const reader = resp.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      streamed += BigInt(value.byteLength);
+      if (streamed > sink.maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return {
+          status: resp.status,
+          headers,
+          body: empty,
+          streamedBytes: streamed,
+          sizeLimitExceeded: true
+        };
+      }
+      await sink.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  }
+  return { status: resp.status, headers, body: empty, streamedBytes: streamed };
 }
