@@ -30,6 +30,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
+import path from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { google } from "googleapis";
 import { CodeChallengeMethod } from "google-auth-library";
@@ -56,6 +57,17 @@ function pkce(): { verifier: string; challenge: string } {
 function openInBrowser(url: string): void {
   // Best-effort helper — if the spawn fails, the URL is already
   // printed and the operator can paste manually.
+  //
+  // Only ever launch Google's HTTPS consent page: the OS URL handlers
+  // below will also open executables, file:// and other protocols, so
+  // nothing else may reach them.
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== "https:" || parsed.hostname !== "accounts.google.com") return;
   const platform = process.platform;
   try {
     if (platform === "darwin") {
@@ -65,8 +77,10 @@ function openInBrowser(url: string): void {
       // command separator, so the browser received a truncated URL
       // (Google: "Required parameter is missing: response_type").
       // FileProtocolHandler hands the URL to the default browser
-      // without any shell parsing.
-      spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {
+      // without any shell parsing. Absolute path: a bare name would be
+      // searched in the current directory first.
+      const rundll32 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "rundll32.exe");
+      spawn(rundll32, ["url.dll,FileProtocolHandler", url], {
         detached: true,
         stdio: "ignore"
       }).unref();

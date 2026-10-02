@@ -13,14 +13,16 @@ import path from "node:path";
 import { prisma } from "../lib/db";
 import { loadBackupStorageDir } from "../lib/backup/config";
 import { validateDeterministicDataset, type BaselineDataset } from "./dr-dataset-validation";
-import { assertDrRestoreTarget, safeErrorLabel } from "./dr-restore-guard";
+import { assertDrRestoreTarget, assertDrRestoreTargetReadOnly, safeErrorLabel } from "./dr-restore-guard";
 
 assertDrRestoreTarget();
 
 const BASELINE_PATH = process.env.DR_VALIDATION_BASELINE ?? "C:\\bis-dr-nonprod\\dr-validation-baseline.json";
 
 async function main(): Promise<void> {
-  await assertDrRestoreTarget(prisma);
+  // Read-only: runs on a RECOVERED target, whose single-use marker the
+  // successful restore has already cleared.
+  await assertDrRestoreTargetReadOnly(prisma);
   const baseline = JSON.parse(await fs.readFile(BASELINE_PATH, "utf8")) as {
     dataset: BaselineDataset;
     operator: { email: string; role: string; createdOrUpdatedAdminId: string };

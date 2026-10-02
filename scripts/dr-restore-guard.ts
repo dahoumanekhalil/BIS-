@@ -36,9 +36,8 @@ function refuse(reason: string): never {
   process.exit(1);
 }
 
-export function assertDrRestoreTarget(): void;
-export function assertDrRestoreTarget(client: PrismaClient): Promise<void>;
-export function assertDrRestoreTarget(client?: PrismaClient): void | Promise<void> {
+/** Label + connection-string shape (shared by both guards). */
+function assertRestoreUrlShape(): void {
   if (process.env.DR_ENVIRONMENT_LABEL !== "DR-RESTORE") refuse("DR_ENVIRONMENT_LABEL is not DR-RESTORE");
   let url: URL;
   try {
@@ -52,6 +51,25 @@ export function assertDrRestoreTarget(client?: PrismaClient): void | Promise<voi
   for (const key of url.searchParams.keys()) {
     if (!DR_ALLOWED_QUERY_KEYS.has(key)) refuse(`query parameter '${key}' is not allowed`);
   }
+}
+
+/**
+ * READ-ONLY tooling only (post-restore validation). A successful restore
+ * clears the single-use marker, so on a RECOVERED target only the label,
+ * the URL shape and the server-reported database name are pinned. Never
+ * use this from a script that writes — use `assertDrRestoreTarget`.
+ */
+export async function assertDrRestoreTargetReadOnly(client: PrismaClient): Promise<void> {
+  assertRestoreUrlShape();
+  const rows = await client.$queryRaw<Array<{ db: string }>>`SELECT current_database() AS db`;
+  if (rows[0]?.db !== DR_RESTORE_DATABASE_NAME) refuse("server reports a different database");
+}
+
+/** Full guard (marker required) — for anything that restores or writes. */
+export function assertDrRestoreTarget(): void;
+export function assertDrRestoreTarget(client: PrismaClient): Promise<void>;
+export function assertDrRestoreTarget(client?: PrismaClient): void | Promise<void> {
+  assertRestoreUrlShape();
   if (!client) return;
   return checkRemoteRestoreTarget(client).then((r) => {
     if (!r.ok) refuse(`server-side identity check: ${r.reason}`);
