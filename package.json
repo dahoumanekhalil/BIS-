@@ -46,6 +46,7 @@
     "test:backup-verify": "node --conditions=react-server --import tsx --test scripts/backup-verify.test.ts",
     "test:backup-rbac": "node --conditions=react-server --import tsx --test scripts/backup-rbac.test.ts",
     "test:backup-restore": "node --conditions=react-server --import tsx --test scripts/backup-restore.test.ts",
+    "test:backup-restore-replication-rows": "node --conditions=react-server --import tsx --test scripts/backup-restore-replication-rows.test.ts",
     "test:backup-scheduler": "node --conditions=react-server --import tsx --test scripts/backup-scheduler.test.ts",
     "test:backup-e2e": "node --conditions=react-server --import tsx --test scripts/backup-e2e.test.ts",
     "test:backup-drive-schema": "node --conditions=react-server --import tsx --test scripts/backup-drive-schema.test.ts",

@@ -59,6 +59,11 @@ import { BackupServiceError, type Actor } from "./service";
 //   • The RestoreOperation, safety Backup, and source Backup rows are
 //     preserved across the destructive boundary (upserted after the row
 //     wipe) so the audit chain survives the operation that wiped it.
+//   • Google Drive replication rows (excluded from backup content) are
+//     carried across the destructive boundary inside the same
+//     transaction: kept for every Backup that exists after the restore,
+//     never orphaned, FK left RESTRICT, no Drive I/O. See
+//     applyRestoreDestructively.
 //   • Only ONE restore can run at a time. Enforced via a check-then-
 //     insert-then-re-check sequence: (1) refuse if any Backup is
 //     PENDING/RUNNING OR any RestoreOperation is INITIATED/PREFLIGHT/
@@ -573,10 +578,11 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
       }
     });
 
+    let replication: ReplicationCarryOver = { preserved: 0, dropped: 0, attestationsCleared: 0, droppedBackupIds: [] };
     try {
       await client.$transaction(
         async (tx) => {
-          await applyRestoreDestructively(tx, grouped, {
+          replication = await applyRestoreDestructively(tx, grouped, {
             preservedSource,
             preservedSafety,
             preservedRestoreOp
@@ -656,7 +662,11 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
         sourceBackupId: opts.backupId,
         safetyBackupId: safetyDump.backupId,
         totalRows: grouped.totalRows,
-        forced: opts.force === true
+        forced: opts.force === true,
+        replicationRowsPreserved: replication.preserved,
+        replicationRowsDropped: replication.dropped,
+        replicationAttestationsCleared: replication.attestationsCleared,
+        replicationDroppedBackupIds: replication.droppedBackupIds
       }
     });
 
@@ -698,14 +708,45 @@ interface Preserved {
   >;
 }
 
+/** Replication bookkeeping carried across the destructive apply. */
+export interface ReplicationCarryOver {
+  /** Rows re-inserted because their Backup exists after the restore. */
+  preserved: number;
+  /** Rows not re-inserted: their Backup is absent after the restore. */
+  dropped: number;
+  /** Preserved rows whose SHA-256 attestation no longer matched. */
+  attestationsCleared: number;
+  /**
+   * Backup ids of the dropped rows (not secret), capped at
+   * DROPPED_IDS_AUDIT_CAP, so the audit trail names the Drive copies that
+   * no longer have a local pointer (still discoverable by appProperties).
+   */
+  droppedBackupIds: string[];
+}
+
+const DROPPED_IDS_AUDIT_CAP = 50;
+
 /**
  * Run the destructive apply inside an interactive transaction:
+ *   0. Set aside every BackupReplication row (see below).
  *   1. DELETE all rows in DROP_ORDER
  *   2. INSERT rows per model in MODEL_ORDER (batched createMany)
  *      • Two-pass for BadgeCredential (self-relation): pass 1 inserts
  *        with rotatedFromId=null, pass 2 restores it via bulk UPDATE.
  *   3. Upsert the preserved audit-chain rows so the operation is
  *      visible after the wipe.
+ *   4. Re-insert the set-aside BackupReplication rows whose Backup
+ *      exists after the restore.
+ *
+ * BackupReplication is deliberately EXCLUDED from backup content
+ * (model-order.ts) and references Backup with ON DELETE RESTRICT, so
+ * the Backup wipe in step 1 would otherwise fail. Its rows describe the
+ * REMOTE copies, which a local restore does not change, so they are
+ * preserved (Plan §O.1/§O.3: local lifecycle events leave them
+ * unchanged) rather than rebuilt. A row whose Backup does not exist
+ * after the restore cannot exist (FK) and is not re-inserted; its Drive
+ * files are untouched and remain discoverable by appProperties. The FK
+ * itself stays RESTRICT. DB-only — no Drive I/O in this transaction.
  *
  * On any exception, the interactive transaction rolls back — the DB
  * is left EXACTLY as it was before this function was invoked. The
@@ -715,7 +756,11 @@ async function applyRestoreDestructively(
   tx: Prisma.TransactionClient,
   grouped: DecodedGroups,
   preserved: Preserved
-): Promise<void> {
+): Promise<ReplicationCarryOver> {
+  // ── Set aside replication bookkeeping (read inside the tx) ──────────
+  const replicationRows = await tx.backupReplication.findMany();
+  await tx.backupReplication.deleteMany({});
+
   // ── Wipe ────────────────────────────────────────────────────────────
   // DELETE FROM per model in DROP_ORDER (reverse of MODEL_ORDER). Explicit
   // and safe — TRUNCATE CASCADE would silently touch tables outside our
@@ -793,6 +838,49 @@ async function applyRestoreDestructively(
     create: preservedRestoreOpToCreate(preserved.preservedRestoreOp),
     update: preservedRestoreOpToUpdate(preserved.preservedRestoreOp)
   });
+
+  // ── Re-insert replication rows whose Backup survived ───────────────
+  // A SHA-256 attestation is only kept while it still equals the
+  // restored row's contentSha256, so the restored DB can never claim a
+  // FULL_SHA256 verification of content it no longer describes.
+  if (replicationRows.length === 0) {
+    return { preserved: 0, dropped: 0, attestationsCleared: 0, droppedBackupIds: [] };
+  }
+  const surviving = await tx.backup.findMany({
+    where: { id: { in: replicationRows.map((r) => r.backupId) } },
+    select: { id: true, contentSha256: true }
+  });
+  const contentById = new Map(surviving.map((b) => [b.id, b.contentSha256]));
+  let attestationsCleared = 0;
+  const keep = replicationRows
+    .filter((r) => contentById.has(r.backupId))
+    .map((r) => {
+      if (
+        r.attestedContentSha256 !== null &&
+        r.attestedContentSha256 !== contentById.get(r.backupId)
+      ) {
+        attestationsCleared++;
+        return {
+          ...r,
+          attestedContentSha256: null,
+          lastVerifyLevel: "NONE" as const,
+          lastVerifiedAt: null
+        };
+      }
+      return r;
+    });
+  if (keep.length > 0) {
+    await tx.backupReplication.createMany({ data: keep });
+  }
+  return {
+    preserved: keep.length,
+    dropped: replicationRows.length - keep.length,
+    attestationsCleared,
+    droppedBackupIds: replicationRows
+      .filter((r) => !contentById.has(r.backupId))
+      .map((r) => r.backupId)
+      .slice(0, DROPPED_IDS_AUDIT_CAP)
+  };
 }
 
 function preservedBackupToCreate(
