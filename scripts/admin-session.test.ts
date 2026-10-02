@@ -288,18 +288,31 @@ describe("AdminSession — no plaintext lookup path in the repo", () => {
   });
 
   test("auth helper hashes the cookie token before every Prisma call", async () => {
-    const src = await readFile(
+    // The auth layer is lib/admin/auth.ts + lib/admin/session-revocation.ts
+    // (hashing + bulk revocation live in the latter, free of Next.js
+    // request APIs). Every check below applies to BOTH files.
+    const authSrc = await readFile(
       new URL("../lib/admin/auth.ts", import.meta.url),
       "utf8"
     );
+    const revocationSrc = await readFile(
+      new URL("../lib/admin/session-revocation.ts", import.meta.url),
+      "utf8"
+    );
+    const src = authSrc + "\n" + revocationSrc;
     // `hashToken(token)` (or equivalent) MUST appear immediately
     // before every `where: { tokenHash: ... }` — otherwise the raw
     // token could be used directly.
-    // Structural check: the file defines a private hashToken helper
-    // AND every AdminSession lookup uses `tokenHash` (not `token`).
+    // Structural check: the layer defines the hashToken helper, auth.ts
+    // uses that same helper, AND every AdminSession lookup uses
+    // `tokenHash` (not `token`).
     assert.ok(
-      /function hashToken\(/.test(src),
+      /function hashToken\(/.test(revocationSrc),
       "hashToken helper missing"
+    );
+    assert.ok(
+      /import \{ hashToken \} from "\.\/session-revocation";/.test(authSrc),
+      "lib/admin/auth.ts must hash with the shared hashToken helper"
     );
     // No `where: { token:` remains.
     assert.equal(

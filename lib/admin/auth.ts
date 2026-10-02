@@ -2,10 +2,11 @@ import "server-only";
 
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { createHash, randomBytes } from "crypto";
+import { randomBytes } from "crypto";
 import { prisma } from "@/lib/db";
 import { AdminStatus, type AdminUser } from "@prisma/client";
 import { canWithOverrides, type Permission } from "./rbac";
+import { hashToken } from "./session-revocation";
 
 const COOKIE_NAME = "bis_admin_session";
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12h
@@ -14,13 +15,9 @@ export function newSessionToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-// Phase 15 — the DB stores only sha256(rawToken). The raw token lives
-// exclusively in the client's HTTP-only cookie; a DB dump cannot be
-// replayed directly as a session because sha256 is one-way. Mirrors the
-// AccountSession pattern (lib/account/auth.ts:hashToken).
-function hashToken(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
-}
+// Token hashing + bulk revocation live in ./session-revocation (no Next.js
+// request APIs, so tests can exercise them); re-exported for callers.
+export { revokeOtherAdminSessions } from "./session-revocation";
 
 export async function createSession(userId: string): Promise<string> {
   const token = newSessionToken();
@@ -96,34 +93,6 @@ export async function requirePermission(perm: Permission): Promise<CurrentAdmin>
     redirect(`/admin/dashboard?denied=${perm}`);
   }
   return admin;
-}
-
-/**
- * Delete every AdminSession for `userId` EXCEPT the one whose raw cookie
- * token is presented by the caller (typically read from the request via
- * `readSessionToken`). Used by the "change password" flow so a legitimate
- * password change locks out any hijacked / shared-workstation sessions
- * while keeping the actor's own tab logged in.
- *
- * `currentRawToken` may be null (caller has no cookie) — in that case
- * every session for the user is deleted. Returns the number of rows
- * removed.
- *
- * Hashing is done via the private `hashToken` inside this module so the
- * raw token never leaves the auth layer.
- */
-export async function revokeOtherAdminSessions(
-  userId: string,
-  currentRawToken: string | null
-): Promise<number> {
-  const currentHash = currentRawToken ? hashToken(currentRawToken) : null;
-  const where = currentHash
-    ? { userId, NOT: { tokenHash: currentHash } }
-    : { userId };
-  const { count } = await prisma.adminSession
-    .deleteMany({ where })
-    .catch(() => ({ count: 0 }));
-  return count;
 }
 
 // Phase 15 — accepts the raw cookie token and hashes internally before

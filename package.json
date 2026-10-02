@@ -26,6 +26,7 @@
     "test:admin-login": "node --conditions=react-server --import tsx --test scripts/admin-login.test.ts",
     "test:admin-password-reset": "node --conditions=react-server --import tsx --test scripts/admin-password-reset.test.ts",
     "test:admin-session": "node --conditions=react-server --import tsx --test scripts/admin-session.test.ts",
+    "test:admin-session-revoke-others": "node --conditions=react-server --import tsx --test scripts/admin-session-revoke-others.test.ts",
     "test:admin-scan": "node --conditions=react-server --import tsx --test scripts/admin-scan.test.ts",
     "test:admin-spaces": "node --conditions=react-server --import tsx --test scripts/admin-spaces.test.ts",
     "test:badge-ui": "node --conditions=react-server --import tsx --test scripts/badge-ui.test.ts",

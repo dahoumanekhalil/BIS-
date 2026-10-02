@@ -4,6 +4,7 @@ import { useState, useTransition } from "react";
 
 import {
   changePasswordAction,
+  signOutOtherSessionsAction,
   updateProfileAction,
   type AccountActionState
 } from "./actions";
@@ -15,9 +16,10 @@ export type AccountFormInitial = {
   email: string;
 };
 
-// Two independent forms:
+// Independent forms:
 //  1) Profile (name + email)   → updateProfileAction
 //  2) Password change          → changePasswordAction
+//  3) Other sessions           → signOutOtherSessionsAction (no password)
 //
 // Each form owns its own local `state` so a success on one doesn't wipe an
 // error banner on the other. The browser never receives the passwordHash;
@@ -27,6 +29,7 @@ export function AccountForm({ initial }: { initial: AccountFormInitial }) {
     <div className="grid gap-6">
       <ProfileForm initial={initial} />
       <PasswordForm />
+      <SessionsForm />
     </div>
   );
 }
@@ -150,6 +153,40 @@ function PasswordForm() {
         Le mot de passe actuel est requis. Le nouveau mot de passe doit
         contenir au moins 6 caractères et être différent de l’ancien.
       </p>
+    </form>
+  );
+}
+
+function SessionsForm() {
+  const [pending, startTransition] = useTransition();
+  const [state, setState] = useState<AccountActionState>(IDLE);
+
+  return (
+    <form
+      action={() =>
+        startTransition(async () => {
+          setState(await signOutOtherSessionsAction());
+        })
+      }
+      className="rounded-[16px] border border-line bg-white p-6"
+    >
+      <Legend title="Sessions" />
+      <p className="mt-3 text-[13px] leading-relaxed text-ink/70">
+        Déconnecte toutes vos autres sessions (autres navigateurs ou
+        appareils). Cette session-ci reste ouverte. Aucun mot de passe
+        n’est requis : utilisez-le si vous soupçonnez qu’une session vous a
+        été dérobée.
+      </p>
+      <div className="mt-6 flex items-center gap-3">
+        <button
+          type="submit"
+          disabled={pending}
+          className="rounded-btn bg-ink px-4 py-2 text-[13px] font-bold text-lime disabled:opacity-60"
+        >
+          {pending ? "Déconnexion…" : "Déconnecter les autres sessions"}
+        </button>
+        <StatusPill state={state} />
+      </div>
     </form>
   );
 }
