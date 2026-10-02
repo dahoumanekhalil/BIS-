@@ -10,7 +10,10 @@ import "server-only";
 // No authorization check happens inside this module.
 //
 // This module is the DOWNLOAD-FIRST leg of remote restore (§N.3
-// "Path A, preferred, safest"). It:
+// "Path A, preferred, safest"). The caller supplies the two Drive file
+// ids located by `remote-discovery.ts` (folder marker + name, then
+// `appProperties` tags) — a restore target is a fresh database, so no
+// local `BackupReplication` row is consulted. It:
 //   1. Creates an isolated staging subdirectory under
 //      `<storage>/staging/drive-restore-<opId>/`.
 //   2. Downloads the .bin and .manifest.json from Drive with size
@@ -20,17 +23,21 @@ import "server-only";
 //      the downloaded bytes — HMAC + AES-GCM + content SHA-256 +
 //      NDJSON structural + row-count consistency + schema
 //      compatibility check.
-//   4. On verify failure → aborts. Staging tree is torn down before
-//      the failure surfaces.
+//   4. On verify failure, or a schema-incompatible backup → aborts
+//      (remote restore has no `force` override). Staging tree is torn
+//      down before the failure surfaces.
 //   5. On verify success:
 //      * If a local `Backup` row for this backupId already exists →
 //        refuses with `LOCAL_BACKUP_ALREADY_PRESENT`. The plan says
 //        the operator must fall back to the existing local restore
 //        rather than let this pipeline reshape local state.
-//      * If no local row exists → inserts a `Backup(status=COMPLETED)`
-//        row with `contentSha256` / `manifestSha256` / `schemaSha256`
-//        derived from the manifest, and promotes the two staged files
-//        into `published/`.
+//      * If no local row exists → promotes the two staged files into
+//        `published/`, then inserts a `Backup(status=COMPLETED)` row
+//        whose fields all come from the HMAC-authenticated manifest
+//        bytes. The row describes a real, verified local copy; it is
+//        required because `RestoreOperation.backupId` is a NOT NULL FK
+//        to `Backup` (the restore audit chain), and it is never created
+//        before verification + schema validation succeed.
 //
 // Absolute invariants preserved:
 //   * No plaintext ever leaves the encrypted `.bin` — the verifier is
@@ -83,11 +90,6 @@ import {
   downloadDriveFile
 } from "./download";
 import type { HttpClient } from "./http";
-import {
-  REPLICATION_DESTINATION,
-  remoteBinFileName,
-  remoteManifestFileName
-} from "./uploader";
 
 // ─── Public types ─────────────────────────────────────────────────────────
 
@@ -105,22 +107,28 @@ export type RemoteRestoreDeps = {
    */
   storageDirOverride?: string;
   /**
-   * Caller-supplied Drive file ids. When set, the DB lookup for the
-   * `BackupReplication` row is SKIPPED — this is the disaster-recovery
-   * mode where the local DB may not carry a replication row at all
-   * (e.g., restored from an earlier snapshot; §N.3 step 1). The
-   * caller (a Layer P server action) is responsible for validating
-   * that the ids belong to our folder + carry our backupId marker,
-   * per the plan's operator-safety notes.
-   *
-   * When NOT set, the module falls back to Mode-1: look up the
-   * `BackupReplication` row for `(backupId, GOOGLE_DRIVE)` and use
-   * its `remoteBinFileId` / `remoteManifestFileId` fields.
+   * Drive file ids of the two artifacts, as located by
+   * `discoverRemoteBackup` inside the app-managed folder (§N.3 step 1).
+   * Shape-checked again here before any request is built.
    */
-  overrideRemoteFileIds?: {
+  remoteFileIds: {
     remoteBinFileId: string;
     remoteManifestFileId: string;
   };
+};
+
+/**
+ * What the restore pipeline may trust about a downloaded backup: every
+ * field is taken from the manifest bytes `verifyBackup` HMAC-verified
+ * (plus their SHA-256), never from Drive metadata.
+ */
+export type VerifiedRemoteBackup = {
+  backupId: string;
+  contentSha256: string;
+  manifestSha256: string;
+  schemaSha256: string;
+  sizeBytes: number;
+  totalRows: number;
 };
 
 export type RemoteRestoreOutcome =
@@ -130,14 +138,10 @@ export type RemoteRestoreOutcome =
       operationId: string;
       binPath: string;
       manifestPath: string;
+      verified: VerifiedRemoteBackup;
     }
   | {
       outcome: "REFUSED_LOCAL_ALREADY_PRESENT";
-      backupId: string;
-      operationId: string;
-    }
-  | {
-      outcome: "REFUSED_NOT_REPLICATED";
       backupId: string;
       operationId: string;
     }
@@ -148,6 +152,12 @@ export type RemoteRestoreOutcome =
       code: string;
       stage: string;
       detail?: string;
+    }
+  | {
+      /** Cryptographically valid, but built for a different schema. */
+      outcome: "SCHEMA_INCOMPATIBLE";
+      backupId: string;
+      operationId: string;
     }
   | {
       outcome: "DOWNLOAD_FAILED";
@@ -177,45 +187,7 @@ export async function downloadAndVerifyDriveBackup(
 ): Promise<RemoteRestoreOutcome> {
   const operationId = randomUUID();
 
-  // Resolve the remote file ids. Either the caller supplied them
-  // directly (Mode-2 DR path) or we look up the BackupReplication row
-  // for this backupId (Mode-1 default).
-  let remoteBinFileId: string;
-  let remoteManifestFileId: string;
-  if (deps.overrideRemoteFileIds) {
-    remoteBinFileId = deps.overrideRemoteFileIds.remoteBinFileId;
-    remoteManifestFileId = deps.overrideRemoteFileIds.remoteManifestFileId;
-  } else {
-    const rep = await deps.prisma.backupReplication.findUnique({
-      where: {
-        backupId_destination: {
-          backupId,
-          destination: REPLICATION_DESTINATION
-        }
-      },
-      select: {
-        id: true,
-        status: true,
-        remoteBinFileId: true,
-        remoteManifestFileId: true,
-        remoteFolderId: true
-      }
-    });
-    if (
-      rep === null ||
-      rep.status !== "COMPLETED" ||
-      typeof rep.remoteBinFileId !== "string" ||
-      typeof rep.remoteManifestFileId !== "string"
-    ) {
-      return {
-        outcome: "REFUSED_NOT_REPLICATED",
-        backupId,
-        operationId
-      };
-    }
-    remoteBinFileId = rep.remoteBinFileId;
-    remoteManifestFileId = rep.remoteManifestFileId;
-  }
+  const { remoteBinFileId, remoteManifestFileId } = deps.remoteFileIds;
   assertSafeFileId(remoteBinFileId);
   assertSafeFileId(remoteManifestFileId);
 
@@ -330,10 +302,21 @@ export async function downloadAndVerifyDriveBackup(
         detail: verifyResult.detail
       };
     }
+    // Schema gate BEFORE promotion / row insert: a backup built for a
+    // different schema never becomes a local record here. (The local
+    // restore's SUPER_ADMIN `force` override is deliberately not
+    // offered on the remote path.)
+    if (verifyResult.schemaCompatible !== true) {
+      return {
+        outcome: "SCHEMA_INCOMPATIBLE",
+        backupId,
+        operationId
+      };
+    }
 
     // Read + hash + parse the manifest BEFORE promotion (G7 INFO-2).
-    // This closes the tiny TOCTOU window between the promote rename
-    // and a subsequent read from the moved path — the bytes we hash
+    // This closes the tiny TOCTOU window between promotion and a
+    // subsequent read from the published path — the bytes we hash
     // are the same bytes `verifyBackup` already HMAC-authenticated.
     const manifestBytes = await fs.readFile(manifestPath);
     const manifest = parseManifestUnverified(manifestBytes);
@@ -359,40 +342,59 @@ export async function downloadAndVerifyDriveBackup(
     // verifier's semantics: the download passed every crypto + structural
     // check, but the caller may still want to invoke the local verifier
     // (which will run again as part of the restore pipeline).
-    await deps.prisma.backup.create({
-      data: {
-        id: backupId,
-        status: "COMPLETED",
-        kind: manifest.kind,
-        schemaSha256: manifest.schemaSha256,
-        appVersion: manifest.appVersion,
-        formatVersion: manifest.formatVersion,
-        encryptionVersion: manifest.encryptionVersion,
-        sizeBytes: BigInt(manifest.sizeBytes),
-        contentSha256: manifest.contentSha256,
-        manifestSha256,
-        fileName: publishedBinFileName(backupId),
-        rowCounts: manifest.rowCounts,
-        // G7 LOW-1: the manifest field is a Zod-validated ISO string.
-        // Parse it into a Date explicitly rather than casting through
-        // `unknown` — Prisma expects a real Date instance.
-        startedAt: new Date(manifest.createdAt),
-        completedAt: deps.now()
-      }
-    });
+    try {
+      await deps.prisma.backup.create({
+        data: {
+          id: backupId,
+          status: "COMPLETED",
+          kind: manifest.kind,
+          schemaSha256: manifest.schemaSha256,
+          appVersion: manifest.appVersion,
+          formatVersion: manifest.formatVersion,
+          encryptionVersion: manifest.encryptionVersion,
+          sizeBytes: BigInt(manifest.sizeBytes),
+          contentSha256: manifest.contentSha256,
+          manifestSha256,
+          fileName: publishedBinFileName(backupId),
+          rowCounts: manifest.rowCounts,
+          // G7 LOW-1: the manifest field is a Zod-validated ISO string.
+          // Parse it into a Date explicitly rather than casting through
+          // `unknown` — Prisma expects a real Date instance.
+          startedAt: new Date(manifest.createdAt),
+          completedAt: deps.now()
+        }
+      });
+    } catch (err) {
+      // No row → the promoted files would be orphans that block every
+      // retry ("refusing to overwrite"). Remove exactly the files THIS
+      // call promoted, then surface the failure.
+      await Promise.all([
+        fs.unlink(promoted.binPath).catch(() => undefined),
+        fs.unlink(promoted.manifestPath).catch(() => undefined)
+      ]);
+      throw err;
+    }
 
     return {
       outcome: "LOCAL_BACKUP_MATERIALIZED",
       backupId,
       operationId,
       binPath: promoted.binPath,
-      manifestPath: promoted.manifestPath
+      manifestPath: promoted.manifestPath,
+      verified: {
+        backupId,
+        contentSha256: manifest.contentSha256,
+        manifestSha256,
+        schemaSha256: manifest.schemaSha256,
+        sizeBytes: manifest.sizeBytes,
+        totalRows: verifyResult.totalRows ?? 0
+      }
     };
   } finally {
     // Always tear down the per-restore staging subdir. On a successful
-    // promotion the files have already been moved (rename) out of it,
-    // so this is a cleanup of the empty directory. On any failure this
-    // wipes the downloaded artifacts so no leftover state exists.
+    // promotion the published copies are separate hard links, so this
+    // only removes the staged names. On any failure this wipes the
+    // downloaded artifacts so no leftover state exists.
     await deleteStagingSubdir(stagingDir).catch(() => undefined);
   }
 }
@@ -469,8 +471,8 @@ async function createOverrideStagingSubdir(
  * discipline: bin first, then manifest; on manifest failure the bin
  * is rolled back. Never overwrites an existing published file.
  *
- * Uses `fs.rename` on the same filesystem — atomic on POSIX and, on
- * Windows, atomic when the destination does not exist (asserted).
+ * Uses `fs.link` (same filesystem: staging/ and published/ share the
+ * storage root) — atomic and no-overwrite on POSIX and NTFS (EEXIST).
  */
 async function promoteFilesToPublished(
   backupId: string,
@@ -490,23 +492,40 @@ async function promoteFilesToPublished(
   );
   // Refuse to overwrite an existing published file. If we got here we
   // already confirmed no Backup row exists, so the presence of a file
-  // is an orphan we do NOT own.
+  // is an orphan we do NOT own. The early check gives a clean error; the
+  // no-overwrite link below is what actually closes the race.
   await assertDoesNotExist(binPublished);
   await assertDoesNotExist(manifestPublished);
-  await fs.rename(binStagedPath, binPublished);
+  await linkNoOverwrite(binStagedPath, binPublished);
   try {
-    await fs.rename(manifestStagedPath, manifestPublished);
+    await linkNoOverwrite(manifestStagedPath, manifestPublished);
   } catch (err) {
     // Roll back the bin so we don't leave a manifest-less published
     // .bin behind for the reconciliation sweep to flag.
-    try {
-      await fs.rename(binPublished, binStagedPath);
-    } catch {
-      // best-effort
+    await fs.unlink(binPublished).catch(() => undefined);
+    throw err;
+  }
+  // The staged originals are removed by the caller's staging teardown.
+  return { binPath: binPublished, manifestPath: manifestPublished };
+}
+
+/**
+ * Atomic no-overwrite promotion (same volume: staging/ and published/
+ * share the storage root). `link` fails with EEXIST if the destination
+ * appeared since the check — unlike `rename`, which replaces on POSIX.
+ */
+async function linkNoOverwrite(src: string, dest: string): Promise<void> {
+  try {
+    await fs.link(src, dest);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new GoogleDriveOperationError(
+        "CONFIGURATION_ERROR",
+        "CONFIGURATION_ERROR: refusing to overwrite an existing published file"
+      );
     }
     throw err;
   }
-  return { binPath: binPublished, manifestPath: manifestPublished };
 }
 
 async function assertDoesNotExist(full: string): Promise<void> {

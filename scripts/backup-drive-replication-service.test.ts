@@ -653,19 +653,22 @@ describe("restoreFromDriveService — two-key gate", () => {
     }
   });
 
-  // Regression: re-auth must happen BEFORE any Drive I/O. Previously the
-  // service downloaded from Drive, promoted files, and inserted a Backup
-  // row before `runRestore` checked the phrase + password.
+  // Regression: re-auth must happen BEFORE any Drive I/O (proven on a real
+  // restore target in backup-drive-remote-restore-integration). On a
+  // database that is NOT a restore target the target guard refuses even
+  // earlier: the password is never evaluated and the shared per-admin
+  // re-auth bucket is never touched (so a stolen session cannot use the
+  // remote path to lock the admin out of local restore).
   for (const [label, phraseFor, password] of [
     ["wrong password", (id: string) => "RESTORE " + id.slice(0, 8), "not-the-password"],
     ["wrong phrase", (_id: string) => "RESTORE nope", "test-only-do-not-use"]
   ] as const) {
-    test(`SUPER_ADMIN with ${label} → CONFIRMATION_INVALID before any Drive I/O`, async () => {
+    test(`non-target database, ${label} → RESTORE_TARGET_REFUSED; password never evaluated, no Drive I/O`, async () => {
       setDriveEnabledWithCanaryEnv();
       let oauthFactoryCalls = 0;
       _setOAuth2ClientFactoryForTesting(() => {
         oauthFactoryCalls += 1;
-        throw new Error("Drive must not be contacted before re-auth");
+        throw new Error("Drive must not be contacted");
       });
       const prisma = await makePrisma();
       try {
@@ -679,16 +682,15 @@ describe("restoreFromDriveService — two-key gate", () => {
           adminPassword: password
         });
         assert.equal(r.ok, false);
-        if (!r.ok) assert.equal(r.code, "CONFIRMATION_INVALID");
+        if (!r.ok) assert.equal(r.code, "RESTORE_TARGET_REFUSED");
         assert.equal(oauthFactoryCalls, 0, "no OAuth client / token fetch");
         assert.equal(await prisma.backup.count(), backupsBefore, "no Backup row inserted");
         const audits = await fetchAuditsForOperation(prisma, r.operationId);
         const actions = audits.map((a) => a.action);
-        assert.ok(actions.includes("backup.replication.restore.failure"));
+        assert.ok(actions.includes("backup.replication.restore.target_refused"));
+        assert.ok(!actions.includes("backup.replication.restore.reauth_failed"), "password not evaluated");
         assert.ok(!actions.includes("backup.replication.restore.request"));
-        assert.ok(!actions.includes("backup.replication.download.start"));
-        const blob = JSON.stringify(audits);
-        assert.ok(!blob.includes(password), "password never audited");
+        assert.ok(!JSON.stringify(audits).includes(password), "password never audited");
       } finally {
         _setOAuth2ClientFactoryForTesting(null);
         await prisma.$disconnect();
@@ -696,44 +698,30 @@ describe("restoreFromDriveService — two-key gate", () => {
     });
   }
 
-  test("re-auth failures are throttled per actor and audited against the backup", async () => {
+  test("non-target database: repeated wrong passwords never consume the shared re-auth bucket", async () => {
     setDriveEnabledWithCanaryEnv();
-    let oauthFactoryCalls = 0;
-    _setOAuth2ClientFactoryForTesting(() => {
-      oauthFactoryCalls += 1;
-      throw new Error("Drive must not be contacted");
-    });
     const prisma = await makePrisma();
+    const { adminReauthKey, ADMIN_REAUTH_FAILS_PER_ACTOR, isBlocked } = await import("../lib/rate-limit");
     try {
       const admin = await seedAdmin(prisma, "SUPER_ADMIN");
       const { backupId } = await seedBackupWithReplication(prisma);
-      const actor = { id: admin.id, role: admin.role };
-      const phrase = "RESTORE " + backupId.slice(0, 8);
-      for (let i = 0; i < 5; i++) {
-        const r = await restoreFromDriveService({ actor, backupId, confirmationPhrase: phrase, adminPassword: "wrong-" + i });
+      for (let i = 0; i < ADMIN_REAUTH_FAILS_PER_ACTOR + 2; i++) {
+        const r = await restoreFromDriveService({
+          actor: { id: admin.id, role: admin.role },
+          backupId,
+          confirmationPhrase: "RESTORE " + backupId.slice(0, 8),
+          adminPassword: "wrong-" + i
+        });
         assert.equal(r.ok, false);
-        if (!r.ok) assert.equal(r.code, "CONFIRMATION_INVALID");
-        const audits = await fetchAuditsForOperation(prisma, r.operationId);
-        const reauth = audits.find((a) => a.action === "backup.replication.restore.reauth_failed");
-        assert.ok(reauth, "reauth_failed audit row written");
-        assert.equal(reauth!.entityId, backupId, "correlatable to the target backup");
-        assert.equal((reauth!.meta as { reason?: string }).reason, "password_mismatch");
-        assert.ok(!JSON.stringify(audits).includes("wrong-" + i), "password never audited");
+        if (!r.ok) assert.equal(r.code, "RESTORE_TARGET_REFUSED");
       }
-      // 6th attempt with the CORRECT password is still refused (throttled before scrypt).
-      const blocked = await restoreFromDriveService({ actor, backupId, confirmationPhrase: phrase, adminPassword: "test-only-do-not-use" });
-      assert.equal(blocked.ok, false);
-      if (!blocked.ok) assert.equal(blocked.code, "RATE_LIMITED");
-      const audits = await fetchAuditsForOperation(prisma, blocked.operationId);
-      assert.ok(audits.some((a) => a.action === "backup.replication.restore.reauth_failed" && (a.meta as { reason?: string }).reason === "rate_limited"));
-      assert.equal(oauthFactoryCalls, 0, "no Drive I/O at any point");
+      assert.equal(isBlocked(adminReauthKey(admin.id), ADMIN_REAUTH_FAILS_PER_ACTOR), false, "local restore not locked out");
     } finally {
-      _setOAuth2ClientFactoryForTesting(null);
       await prisma.$disconnect();
     }
   });
 
-  test("re-auth bucket is shared across surfaces (account form failures throttle restore)", async () => {
+  test("re-auth bucket is shared across surfaces (account form failures throttle local restore)", async () => {
     setDriveEnabledWithCanaryEnv();
     let oauthFactoryCalls = 0;
     _setOAuth2ClientFactoryForTesting(() => {
@@ -750,15 +738,57 @@ describe("restoreFromDriveService — two-key gate", () => {
       const phrase = "RESTORE " + backupId.slice(0, 8);
       // Exactly what changePasswordAction records on a wrong current password.
       for (let i = 0; i < ADMIN_REAUTH_FAILS_PER_ACTOR; i++) record(adminReauthKey(admin.id));
+      // Remote path on this (non-target) DB refuses at the target guard;
+      // its RATE_LIMITED behaviour on a real target is covered by the
+      // remote-restore integration suite.
       const remote = await restoreFromDriveService({ actor, backupId, confirmationPhrase: phrase, adminPassword: "test-only-do-not-use" });
       assert.equal(remote.ok, false);
-      if (!remote.ok) assert.equal(remote.code, "RATE_LIMITED");
+      if (!remote.ok) assert.equal(remote.code, "RESTORE_TARGET_REFUSED");
       const local = await runRestore({ actor, backupId, confirmationPhrase: phrase, adminPassword: "test-only-do-not-use", force: false });
       assert.equal(local.ok, false);
       assert.equal(local.code, "RATE_LIMITED");
       assert.equal(oauthFactoryCalls, 0);
     } finally {
       reset(adminReauthKey(admin.id));
+      _setOAuth2ClientFactoryForTesting(null);
+      await prisma.$disconnect();
+    }
+  });
+
+  test("correct credentials on a database that is NOT a restore target → RESTORE_TARGET_REFUSED before any Drive I/O", async () => {
+    setDriveEnabledWithCanaryEnv();
+    let oauthFactoryCalls = 0;
+    _setOAuth2ClientFactoryForTesting(() => {
+      oauthFactoryCalls += 1;
+      throw new Error("Drive must not be contacted on a non-target database");
+    });
+    const savedLabel = process.env.DR_ENVIRONMENT_LABEL;
+    const prisma = await makePrisma();
+    try {
+      const admin = await seedAdmin(prisma, "SUPER_ADMIN");
+      const backupId = makeCuid();
+      for (const label of [undefined, "DR-NONPROD", "DR-RESTORE"]) {
+        if (label === undefined) delete process.env.DR_ENVIRONMENT_LABEL;
+        else process.env.DR_ENVIRONMENT_LABEL = label;
+        const r = await restoreFromDriveService({
+          actor: { id: admin.id, role: admin.role },
+          backupId,
+          confirmationPhrase: "RESTORE " + backupId.slice(0, 8),
+          adminPassword: "test-only-do-not-use"
+        });
+        assert.equal(r.ok, false);
+        if (!r.ok) assert.equal(r.code, "RESTORE_TARGET_REFUSED", `label=${label}`);
+        const audits = await fetchAuditsForOperation(prisma, r.operationId);
+        const refused = audits.find((a) => a.action === "backup.replication.restore.target_refused");
+        assert.ok(refused, "target refusal audited");
+        // The dev database carries no restore-target marker (and is deny-listed).
+        assert.match(String((refused!.meta as { reason?: string }).reason), /^(LABEL_MISMATCH|DENYLISTED_DATABASE|MARKER_MISSING)$/);
+        assert.ok(!audits.some((a) => a.action === "backup.replication.restore.request"));
+      }
+      assert.equal(oauthFactoryCalls, 0, "no OAuth client / token fetch");
+    } finally {
+      if (savedLabel === undefined) delete process.env.DR_ENVIRONMENT_LABEL;
+      else process.env.DR_ENVIRONMENT_LABEL = savedLabel;
       _setOAuth2ClientFactoryForTesting(null);
       await prisma.$disconnect();
     }

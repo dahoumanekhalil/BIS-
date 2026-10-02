@@ -5,7 +5,9 @@ import { KpiCard, EmptyState } from "@/components/admin/ui";
 import { prisma } from "@/lib/db";
 import { canWithOverrides } from "@/lib/admin/rbac";
 import { backupConfigStatus } from "@/lib/backup/config";
+import { checkRemoteRestoreTarget } from "@/lib/backup/replication/restore-target";
 import { CreateBackupButton, ManualTickButton } from "./_ui/action-buttons";
+import { RestoreFromDriveByIdPanel } from "./replication/_ui/action-buttons";
 
 // Server-rendered dashboard. Every fetch is done inline here — no client-side
 // state ownership of authorization decisions. The client-component islands
@@ -18,6 +20,13 @@ export default async function BackupsDashboardPage() {
   const canCreate = await canWithOverrides(user.role, "backup.create");
   const canSettings = await canWithOverrides(user.role, "backup.settings");
   const canRestore = await canWithOverrides(user.role, "backup.restore");
+  // Restore-from-Drive by id is offered only on a designated DR restore
+  // target, to holders of BOTH keys. UX gating only — the service
+  // re-checks everything.
+  const showRemoteRestore =
+    canRestore &&
+    (await canWithOverrides(user.role, "backup.replication.restore")) &&
+    (await checkRemoteRestoreTarget(prisma)).ok;
 
   const config = backupConfigStatus();
 
@@ -244,6 +253,24 @@ export default async function BackupsDashboardPage() {
             </div>
           </div>
         </section>
+
+        {showRemoteRestore && (
+          <section
+            role="region"
+            aria-label="Restauration DR depuis Google Drive"
+            className="rounded-card border border-amber-300 bg-amber-50/40 p-5"
+          >
+            <p className="text-[10.5px] font-bold uppercase tracking-[0.24em] text-amber-900">
+              Cible de restauration DR — Google Drive
+            </p>
+            <p className="mt-2 text-[13px] leading-relaxed text-ink/65">
+              Cette base est une cible de restauration désignée. La sauvegarde est localisée dans le dossier Drive de l’application, téléchargée, vérifiée cryptographiquement, puis restaurée.
+            </p>
+            <div className="mt-4 max-w-md">
+              <RestoreFromDriveByIdPanel />
+            </div>
+          </section>
+        )}
 
         {/* Scheduler & retention snapshot */}
         <section className="grid gap-6 lg:grid-cols-2">

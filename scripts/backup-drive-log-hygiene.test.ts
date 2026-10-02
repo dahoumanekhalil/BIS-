@@ -686,7 +686,7 @@ describe("Layer K — restore-remote outcome under leaky Drive failure", () => {
           now: () => new Date(),
           httpTimeoutMs: 30_000,
           storageDirOverride: scratchStorageDir,
-          overrideRemoteFileIds: {
+          remoteFileIds: {
             remoteBinFileId: "remote-bin-id-lk",
             remoteManifestFileId: "remote-mf-id-lk"
           }

@@ -10,8 +10,8 @@ import type { PrismaClient } from "@prisma/client";
 
 export const DR_DATABASE_NAME = "getplus_summit_2026_dr";
 export const DR_DATABASE_PORT = "5433";
-const DR_DATABASE_HOSTS = new Set(["127.0.0.1", "localhost"]);
-const DR_ALLOWED_QUERY_KEYS = new Set([
+export const DR_DATABASE_HOSTS = new Set(["127.0.0.1", "localhost"]);
+export const DR_ALLOWED_QUERY_KEYS = new Set([
   "schema",
   "connection_limit",
   "pool_timeout",

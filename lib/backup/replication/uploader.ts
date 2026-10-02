@@ -924,8 +924,12 @@ async function uploadManifest(
 }
 
 // ─── Idempotency check (§F.3) ─────────────────────────────────────────────
+//
+// Also the artifact lookup for remote-restore discovery
+// (`remote-discovery.ts`): one tagging convention, one query, one
+// match predicate for both upload idempotency and restore.
 
-type IdempotencyResult =
+export type RemoteArtifactLookup =
   | { state: "none" }
   | {
       state: "found";
@@ -936,11 +940,11 @@ type IdempotencyResult =
     }
   | { state: "duplicate" };
 
-async function checkRemoteArtifact(
-  deps: ReplicateDeps,
+export async function checkRemoteArtifact(
+  deps: Pick<ReplicateDeps, "drive" | "folderId">,
   backupId: string,
   artifact: "bin" | "manifest"
-): Promise<IdempotencyResult> {
+): Promise<RemoteArtifactLookup> {
   // G4-LOW #1: validate defensively at the Drive `q=` splicing boundary.
   // If either value ever contained a `'`, `\`, or brace it could subvert
   // the query grammar. Both values are server-generated in the current

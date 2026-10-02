@@ -149,6 +149,7 @@ export async function restoreFromDriveAction(input: {
     backupId: string;
     outcome: string;
     restoreOperationId?: string;
+    targetMarkerCleared?: boolean;
   }>
 > {
   const admin = await requireReplicationPermission(

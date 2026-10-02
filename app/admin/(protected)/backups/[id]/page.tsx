@@ -15,7 +15,6 @@ import {
 } from "../replication/query";
 import {
   ReconcileRemoteButton,
-  RestoreFromDriveButton,
   RetryReplicationButton,
   VerifyRemoteButton
 } from "../replication/_ui/action-buttons";
@@ -44,8 +43,6 @@ export default async function BackupDetailPage({
     canReplicationRetry,
     canReplicationVerify,
     canReplicationReconcile,
-    canReplicationRestore,
-    canBackupRestore,
     result
   ] = await Promise.all([
     canWithOverrides(user.role, "backup.verify"),
@@ -54,13 +51,11 @@ export default async function BackupDetailPage({
     canWithOverrides(user.role, "backup.replication.retry"),
     canWithOverrides(user.role, "backup.replication.verify"),
     canWithOverrides(user.role, "backup.replication.reconcile"),
-    canWithOverrides(user.role, "backup.replication.restore"),
-    canWithOverrides(user.role, "backup.restore"),
     getBackupAction(id)
   ]);
-  // Two-key gate mirrored in the UI. UI hiding is UX only — the action
-  // and the service re-check both permissions server-side.
-  const canRestoreFromDrive = canReplicationRestore && canBackupRestore;
+  // Restore-from-Drive is not offered here: a backup with a detail page
+  // already exists locally, so it is restored with the local wizard. The
+  // remote path serves fresh DR restore targets (backups dashboard).
   const replication = canReplicationView
     ? await loadReplicationForBackup(id)
     : null;
@@ -166,7 +161,6 @@ export default async function BackupDetailPage({
             canRetry={canReplicationRetry}
             canVerify={canReplicationVerify}
             canReconcile={canReplicationReconcile}
-            canRestore={canRestoreFromDrive}
           />
         )}
 
@@ -206,15 +200,13 @@ function ReplicationPanel({
   row,
   canRetry,
   canVerify,
-  canReconcile,
-  canRestore
+  canReconcile
 }: {
   backupId: string;
   row: PublicReplicationView | null;
   canRetry: boolean;
   canVerify: boolean;
   canReconcile: boolean;
-  canRestore: boolean;
 }) {
   return (
     <section className="rounded-card border border-line bg-white p-5">
@@ -324,9 +316,6 @@ function ReplicationPanel({
             )}
             {canReconcile && row.status === "COMPLETED" && (
               <ReconcileRemoteButton backupId={backupId} />
-            )}
-            {canRestore && row.status === "COMPLETED" && (
-              <RestoreFromDriveButton backupId={backupId} />
             )}
           </div>
         </>

@@ -58,6 +58,8 @@
     "test:backup-drive-worker": "node --conditions=react-server --import tsx --test scripts/backup-drive-worker.test.ts",
     "test:backup-drive-verify-remote": "node --conditions=react-server --import tsx --test scripts/backup-drive-verify-remote.test.ts",
     "test:backup-drive-restore-remote": "node --conditions=react-server --import tsx --test scripts/backup-drive-restore-remote.test.ts",
+    "test:backup-drive-remote-restore-integration": "node --conditions=react-server --import tsx --test scripts/backup-drive-remote-restore-integration.test.ts",
+    "test:backup-drive-remote-discovery": "node --conditions=react-server --import tsx --test scripts/backup-drive-remote-discovery.test.ts",
     "test:backup-drive-retention-independence": "node --conditions=react-server --import tsx --test scripts/backup-drive-retention-independence.test.ts",
     "test:backup-drive-local-independence": "node --conditions=react-server --import tsx --test scripts/backup-drive-local-independence.test.ts",
     "test:backup-drive-replication-service": "node --conditions=react-server --import tsx --test scripts/backup-drive-replication-service.test.ts",
