@@ -61,8 +61,12 @@ function openInBrowser(url: string): void {
     if (platform === "darwin") {
       spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
     } else if (platform === "win32") {
-      // `start` is a cmd built-in — run it through cmd /c.
-      spawn("cmd", ["/c", "start", "", url], {
+      // NOT `cmd /c start`: cmd treats every `&` in the OAuth URL as a
+      // command separator, so the browser received a truncated URL
+      // (Google: "Required parameter is missing: response_type").
+      // FileProtocolHandler hands the URL to the default browser
+      // without any shell parsing.
+      spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {
         detached: true,
         stdio: "ignore"
       }).unref();
