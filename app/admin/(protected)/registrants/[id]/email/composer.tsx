@@ -354,6 +354,9 @@ export function EmailComposer({
               >
                 <iframe
                   title="Aperçu email"
+                  // Preview only: no scripts, no same-origin access, even if
+                  // email HTML ever slipped past the sanitizer.
+                  sandbox=""
                   srcDoc={rendered.html}
                   className="block h-[680px] w-full border-0 bg-white"
                 />
@@ -638,6 +641,7 @@ function HistoryModal({
             >
               <iframe
                 title={item.subject}
+                sandbox=""
                 srcDoc={item.html}
                 className="block h-[560px] w-full border-0 bg-white"
               />

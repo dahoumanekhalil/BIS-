@@ -20,6 +20,7 @@ import {
 import { clientIp } from "@/lib/client-ip";
 import { issueEmailVerificationToken } from "@/lib/account/email-verification";
 import { sendVerificationEmail } from "@/lib/email/triggers/auth";
+import { safeErr } from "@/lib/log-safe";
 
 export type AccountActionResult =
   | { ok: true }
@@ -118,7 +119,7 @@ export async function registerAccount(
     });
   } catch (err) {
     // eslint-disable-next-line no-console
-    console.warn("[account] verification email failed to queue", err instanceof Error ? err.message : err);
+    console.warn("[account] verification email failed to queue", safeErr(err));
   }
 
   const token = await createAccountSession(user.id, true);

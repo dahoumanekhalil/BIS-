@@ -97,7 +97,11 @@ export default async function RootLayout({
         <SiteFrame account={navAccount}>{children}</SiteFrame>
         <script
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+          // Escape `<` so no value can ever close the <script> element
+          // (JSON.stringify alone does not escape "</script>").
+          dangerouslySetInnerHTML={{
+            __html: JSON.stringify(jsonLd).replace(/</g, "\\u003c")
+          }}
         />
       </body>
     </html>

@@ -13,6 +13,7 @@ import {
 import { verifyConnection } from "@/lib/email/transport";
 import { sendAdminTestEmail } from "@/lib/email/triggers/admin";
 import { processQueue } from "@/lib/email/worker";
+import { safeErr } from "@/lib/log-safe";
 
 // ─── Admin server actions for /admin/settings/email ─────────────────────
 //
@@ -91,7 +92,7 @@ export async function saveSmtpConfigAction(
     await saveSmtpConfig(parsed.data);
   } catch (err) {
     // eslint-disable-next-line no-console
-    console.error("[settings.email] save failed", err instanceof Error ? err.message : err);
+    console.error("[settings.email] save failed", safeErr(err));
     return {
       status: "error",
       message:
