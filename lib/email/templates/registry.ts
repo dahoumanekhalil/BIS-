@@ -4,9 +4,9 @@
 // receives the same variable bag its code-catalog counterpart does.
 //
 // The registry is used to:
-//   â€¢ populate the "Available variables" panel in the editor
-//   â€¢ validate a template at activation time (unknown vars are rejected)
-//   â€¢ generate example-value substitutions for the admin preview
+//   • populate the "Available variables" panel in the editor
+//   • validate a template at activation time (unknown vars are rejected)
+//   • generate example-value substitutions for the admin preview
 
 export type TemplateVariable = {
   key: string;
@@ -26,30 +26,30 @@ export type TemplateVariable = {
 
 export const TEMPLATE_VARIABLES: TemplateVariable[] = [
   // Profile
-  { key: "firstName", label: "PrÃ©nom", description: "PrÃ©nom du destinataire", example: "Fatima", categories: ["profile"] },
+  { key: "firstName", label: "Prénom", description: "Prénom du destinataire", example: "Fatima", categories: ["profile"] },
   { key: "lastName", label: "Nom", description: "Nom de famille du destinataire", example: "Zohra", categories: ["profile"] },
-  { key: "fullName", label: "Nom complet", description: "PrÃ©nom + nom", example: "Fatima Zohra", categories: ["profile"] },
+  { key: "fullName", label: "Nom complet", description: "Prénom + nom", example: "Fatima Zohra", categories: ["profile"] },
   { key: "email", label: "Email", description: "Adresse email du destinataire", example: "fatima@example.com", categories: ["profile"] },
 
   // Event
-  { key: "eventDate", label: "Dates de l'Ã©vÃ©nement", description: "Plage de dates BIS 2027", example: "3 â€“ 5 janvier 2017", categories: ["event"] },
-  { key: "eventVenue", label: "Lieu de l'Ã©vÃ©nement", description: "Site principal de l'Ã©vÃ©nement", example: "CIC Alger", categories: ["event"] },
+  { key: "eventDate", label: "Dates de l'événement", description: "Plage de dates BIS 2027", example: "3 – 5 janvier 2027", categories: ["event"] },
+  { key: "eventVenue", label: "Lieu de l'événement", description: "Site principal de l'événement", example: "Palais des Expositions SAFEX, Alger", categories: ["event"] },
 
   // Auth
-  { key: "verificationUrl", label: "Lien de vÃ©rification", description: "URL de vÃ©rification d'email (single-use)", example: "https://bis-algeria.dz/api/auth/verify-email?token=â€¦", categories: ["auth"] },
-  { key: "resetUrl", label: "Lien de rÃ©initialisation", description: "URL de reset de mot de passe (single-use)", example: "https://bis-algeria.dz/auth/mot-de-passe-reset?token=â€¦", categories: ["auth"] },
-  { key: "expiresInHours", label: "Expiration (heures)", description: "DurÃ©e de validitÃ© du lien", example: "24", categories: ["auth"] },
-  { key: "issuedAt", label: "Ã‰mis le", description: "Horodatage ISO", example: "2027-11-14T09:00:00Z", categories: ["auth", "admin"] },
+  { key: "verificationUrl", label: "Lien de vérification", description: "URL de vérification d'email (single-use)", example: "https://bis-algeria.dz/api/auth/verify-email?token=…", categories: ["auth"] },
+  { key: "resetUrl", label: "Lien de réinitialisation", description: "URL de reset de mot de passe (single-use)", example: "https://bis-algeria.dz/auth/mot-de-passe-reset?token=…", categories: ["auth"] },
+  { key: "expiresInHours", label: "Expiration (heures)", description: "Durée de validité du lien", example: "24", categories: ["auth"] },
+  { key: "issuedAt", label: "Émis le", description: "Horodatage ISO", example: "2027-01-02T09:00:00Z", categories: ["auth", "admin"] },
 
   // Registration
   { key: "tier", label: "Tarif", description: "Niveau d'inscription", example: "Standard", categories: ["registration"] },
-  { key: "gate", label: "Porte", description: "Porte d'entrÃ©e assignÃ©e", example: "A", categories: ["registration"] },
-  { key: "ticketCode", label: "Code du billet", description: "Code alphanumÃ©rique du billet", example: "BIS-2027-A7X9", categories: ["registration"] },
+  { key: "gate", label: "Porte", description: "Porte d'entrée assignée", example: "A", categories: ["registration"] },
+  { key: "ticketCode", label: "Code du billet", description: "Code alphanumérique du billet", example: "BIS-2027-A7X9", categories: ["registration"] },
 
   // Room registration (Payment-removal Phase 3: rooms are FREE-only,
   // so `roomPrice` and `roomCurrency` are dropped alongside the schema
   // fields.)
-  { key: "roomName", label: "Nom de la salle", description: "Salle ou espace concernÃ©", example: "Salle Kabylie", categories: ["room"] },
+  { key: "roomName", label: "Nom de la salle", description: "Salle ou espace concerné", example: "Salle Kabylie", categories: ["room"] },
 
   // Contact
   { key: "contactName", label: "Nom du contact", description: "Personne ayant soumis le formulaire", example: "Karim Ould", categories: ["contact"] },
@@ -57,7 +57,7 @@ export const TEMPLATE_VARIABLES: TemplateVariable[] = [
   { key: "contactOrganization", label: "Organisation", description: "Entreprise / organisme", example: "OldWorks", categories: ["contact"] },
   { key: "contactReason", label: "Motif", description: "Motif du message", example: "Partenariat / sponsor", categories: ["contact"] },
   { key: "contactSubject", label: "Sujet", description: "Sujet libre", example: "Partenariat BIS 2027", categories: ["contact"] },
-  { key: "contactMessage", label: "Message", description: "Contenu du message", example: "Bonjour, nous serions ravisâ€¦", categories: ["contact"] },
+  { key: "contactMessage", label: "Message", description: "Contenu du message", example: "Bonjour, nous serions ravis…", categories: ["contact"] },
 
   // Admin
   { key: "adminName", label: "Nom de l'administrateur", description: "Nom d'un admin destinataire", example: "Youcef Bekkouche", categories: ["admin"] }

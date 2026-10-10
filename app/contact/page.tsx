@@ -16,11 +16,11 @@ export const metadata = {
 // footer values. Update here to change everywhere.
 const contactConfig = {
   email: "contact@bis-algeria.dz",
-  venue: "CIC Alger",
-  venueLine2: "Centre International de Conférences",
+  venue: "SAFEX Alger",
+  venueLine2: "Palais des Expositions",
   city: "Alger, Algérie",
-  eventDate: "15 · 17 Novembre 2027",
-  mapUrl: "https://www.google.com/maps/search/?api=1&query=CIC+Alger"
+  eventDate: "3 · 5 Janvier 2027",
+  mapUrl: "https://www.google.com/maps/search/?api=1&query=Palais+des+Expositions+SAFEX+Alger"
 } as const;
 
 const infoItems: ContactInfoItem[] = [

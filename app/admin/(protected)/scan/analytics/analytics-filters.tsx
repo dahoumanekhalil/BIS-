@@ -34,7 +34,7 @@ const PRESETS: readonly { key: string; label: string }[] = [
   { key: "today", label: "Aujourd'hui" },
   { key: "yesterday", label: "Hier" },
   { key: "7d", label: "7 derniers jours" },
-  { key: "event", label: "Sommet 15-17 Nov" },
+  { key: "event", label: "Sommet 3-5 Jan" },
   { key: "all", label: "Toute la période" }
 ];
 

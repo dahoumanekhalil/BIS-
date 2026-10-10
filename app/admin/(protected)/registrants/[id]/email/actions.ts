@@ -76,8 +76,8 @@ export async function sendEmail(
     tier: (participant.tier ?? "").replace("_", " "),
     gate: participant.gate ?? "",
     ticketCode: participant.ticketCode ?? "",
-    eventDate: "3 – 5 janvier 2017",
-    eventVenue: "CIC Alger"
+    eventDate: "3 – 5 janvier 2027",
+    eventVenue: "Palais des Expositions SAFEX, Alger"
   };
 
   const content = composeEmailContent({

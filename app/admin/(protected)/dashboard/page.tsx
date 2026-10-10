@@ -41,7 +41,7 @@ export default async function AdminDashboardPage({
         {/* Primary KPIs */}
         <section>
           <p className="text-[10.5px] font-bold uppercase tracking-[0.24em] text-ink/50">
-            Summit overview · 3-5 Janvier 2027 · CIC Alger
+            Summit overview · 3-5 Janvier 2027 · SAFEX Alger
           </p>
           {/* Payment-removal Phase 3: `Paid` and `Revenue` KPIs are gone
               alongside the payment schema drop. The overview is now

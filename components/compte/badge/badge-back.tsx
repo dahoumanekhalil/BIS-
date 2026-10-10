@@ -141,7 +141,7 @@ export function BadgeBack({
 
         <div className="mt-6 flex items-center justify-between border-t border-white/10 pt-3 text-[9.5px] uppercase tracking-[0.20em] text-white/45">
           <span className="font-bold">BIS+ · 2027</span>
-          <span className="font-semibold">Business Innovation Summit</span>
+          <span className="font-semibold">Brand Impact Summit</span>
         </div>
       </div>
     </article>

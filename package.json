@@ -99,7 +99,7 @@
     "html-to-image": "^1.11.13",
     "html5-qrcode": "^2.3.8",
     "jspdf": "^4.2.1",
-    "next": "15.0.3",
+    "next": "15.5.27",
     "nodemailer": "^10.0.10",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
@@ -116,7 +116,7 @@
     "@types/react-dom": "^18.3.1",
     "autoprefixer": "^10.4.20",
     "eslint": "^9.15.0",
-    "eslint-config-next": "15.0.3",
+    "eslint-config-next": "15.5.27",
     "postcss": "^8.4.49",
     "prisma": "^5.22.0",
     "server-only": "^0.0.1",
@@ -127,5 +127,10 @@
   "prisma": {
     "schema": "prisma/schema.prisma",
     "seed": "tsx prisma/seed.ts"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "$postcss"
+    }
   }
 }

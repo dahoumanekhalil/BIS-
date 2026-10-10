@@ -1,6 +1,17 @@
 /** @type {import('next').NextConfig} */
 
 const isProd = process.env.NODE_ENV === "production";
+// https-only directives (HSTS, upgrade-insecure-requests) are ON by default
+// in every production build — safe even if NEXT_PUBLIC_SITE_URL is missing or
+// mistyped at build time. A production build that must be served over plain
+// http (local testing only) opts out explicitly with ALLOW_HTTP_PROD=1.
+const allowHttpProd = process.env.ALLOW_HTTP_PROD === "1";
+const isHttpsSite = isProd && !allowHttpProd;
+if (isProd && allowHttpProd) {
+  console.warn(
+    "\n⚠  ALLOW_HTTP_PROD=1 — HSTS and upgrade-insecure-requests are DISABLED for this build. Never deploy it.\n"
+  );
+}
 
 // Content-Security-Policy. Next.js App Router injects inline bootstrap
 // scripts, so `script-src` needs 'unsafe-inline' (dev additionally needs
@@ -25,7 +36,7 @@ const csp = [
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
-  ...(isProd ? ["upgrade-insecure-requests"] : [])
+  ...(isHttpsSite ? ["upgrade-insecure-requests"] : [])
 ].join("; ");
 
 const securityHeaders = [
@@ -42,7 +53,7 @@ const securityHeaders = [
   { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
   // HSTS only in production: it is ignored over http anyway, and must never
   // pin a developer's localhost to https.
-  ...(isProd
+  ...(isHttpsSite
     ? [{ key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" }]
     : [])
 ];

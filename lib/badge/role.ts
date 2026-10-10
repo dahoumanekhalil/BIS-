@@ -144,7 +144,7 @@ export const BADGE_ROLE_ACCENTS: Record<BadgeRole, BadgeAccent> = {
 // Kept as data so the same values feed the web preview, the PNG
 // export, and the PDF export from one source of truth.
 export const BIS_EVENT_2027 = {
-  name: "Business Innovation Summit",
+  name: "Brand Impact Summit",
   edition: "2027",
   datesLabel: "03 – 05 Janvier 2027",
   venue: "Palais des Expositions SAFEX",

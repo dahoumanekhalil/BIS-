@@ -33,7 +33,7 @@ export default async function AdminLoginPage({
             </span>
           </div>
           <p className="text-[10px] font-bold uppercase tracking-[0.32em] text-white/40">
-            Business & Innovation Summit
+            Brand Impact Summit
           </p>
           <h1 className="mt-3 font-display text-[28px] font-black leading-tight tracking-tight">
             Espace Administrateur
