@@ -42,7 +42,7 @@ import { open as fsOpen, stat as fsStat } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import path from "node:path";
 
-import type { PrismaClient } from "@prisma/client";
+import type { BackupReplication, PrismaClient } from "@prisma/client";
 import type { BackupReplicationErrorCode } from "@prisma/client";
 
 import { classifyGoogleError } from "./classifier";
@@ -54,6 +54,14 @@ import {
   isAttemptCapReached
 } from "./backoff";
 import type { HttpClient } from "./http";
+import {
+  StaleReplicationRowError,
+  claimReplicationRow,
+  ownerExpectation,
+  updateReplicationRowFenced,
+  type ReplicationClaim,
+  type ReplicationRowExpectation
+} from "./fence";
 import {
   CHUNK_ALIGNMENT_BYTES,
   ResumableUploadHttpError,
@@ -159,6 +167,15 @@ export type ReplicateDeps = {
   httpTimeoutMs: number;
   /** Injectable RNG for deterministic backoff in tests. */
   rand?: () => number;
+  /**
+   * The ownership token the worker's claim transaction produced
+   * (./fence.ts). Production callers MUST pass it. The row is resolved
+   * by THIS token (never re-resolved by backupId) and must still be
+   * UPLOADING at this attempt, otherwise `StaleReplicationRowError` is
+   * thrown before any Drive I/O. Without it (tests / test support only)
+   * the uploader claims the row itself by compare-and-set.
+   */
+  claim?: ReplicationClaim;
 };
 
 export type ReplicateResult =
@@ -243,6 +260,32 @@ export async function replicateBackupToDrive(
   backupId: string,
   deps: ReplicateDeps
 ): Promise<ReplicateResult> {
+  // 0. A worker's token must still be current before anything else.
+  //    Production replication runs ONLY under a worker claim (CL-1); the
+  //    claim-less compare-and-set path below is for tests / test support.
+  if (deps.claim === undefined && process.env.NODE_ENV === "production") {
+    throw new GoogleDriveOperationError(
+      "CONFIGURATION_ERROR",
+      "CONFIGURATION_ERROR: replication requires a worker claim in production"
+    );
+  }
+  let claimedRow: BackupReplication | null = null;
+  if (deps.claim !== undefined) {
+    claimedRow = await deps.prisma.backupReplication.findUnique({
+      where: { id: deps.claim.replicationId }
+    });
+    if (
+      claimedRow === null ||
+      claimedRow.backupId !== backupId ||
+      claimedRow.destination !== REPLICATION_DESTINATION ||
+      claimedRow.status !== "UPLOADING" ||
+      claimedRow.attemptCount !== deps.claim.attemptCount
+    ) {
+      throw new StaleReplicationRowError();
+    }
+  }
+  const workerClaim = deps.claim;
+
   // 1. Load Backup (read-only precondition).
   const backup = await deps.prisma.backup.findUnique({
     where: { id: backupId },
@@ -258,6 +301,12 @@ export async function replicateBackupToDrive(
     }
   });
   if (!backup || backup.status !== "VERIFIED") {
+    if (workerClaim !== undefined) {
+      // Hand the claim back; the claim query only picks VERIFIED backups.
+      await updateReplicationRowFenced(deps.prisma, ownerExpectation(workerClaim), {
+        status: "PENDING"
+      });
+    }
     return {
       outcome: "SKIPPED_NOT_VERIFIED",
       backupStatus: backup?.status ?? null
@@ -269,91 +318,62 @@ export async function replicateBackupToDrive(
   ) {
     // A VERIFIED backup without a contentSha256 is a schema
     // invariant break. Refuse to touch it.
-    return {
-      outcome: "FAILED",
-      errorCode: "CONFIGURATION_ERROR",
+    const refused = {
+      errorCode: "CONFIGURATION_ERROR" as const,
       sanitizedMessage:
         "CONFIGURATION_ERROR: backup row is VERIFIED but missing contentSha256",
-      attemptCount: 0
+      retryable: false
     };
+    if (workerClaim !== undefined) {
+      return await recordFailure(deps, ownerExpectation(workerClaim), workerClaim.attemptCount, refused);
+    }
+    return { outcome: "FAILED", errorCode: refused.errorCode, sanitizedMessage: refused.sanitizedMessage, attemptCount: 0 };
   }
   if (backup.sizeBytes === null || backup.sizeBytes === undefined) {
-    return {
-      outcome: "FAILED",
-      errorCode: "CONFIGURATION_ERROR",
+    const refused = {
+      errorCode: "CONFIGURATION_ERROR" as const,
       sanitizedMessage:
         "CONFIGURATION_ERROR: backup row is VERIFIED but missing sizeBytes",
-      attemptCount: 0
+      retryable: false
     };
+    if (workerClaim !== undefined) {
+      return await recordFailure(deps, ownerExpectation(workerClaim), workerClaim.attemptCount, refused);
+    }
+    return { outcome: "FAILED", errorCode: refused.errorCode, sanitizedMessage: refused.sanitizedMessage, attemptCount: 0 };
   }
   const expectedBinSize = Number(backup.sizeBytes);
 
-  // 2. Upsert the replication row. Preserves state across restarts.
-  const now = deps.now();
-  const rep = await deps.prisma.backupReplication.upsert({
-    where: {
-      backupId_destination: {
+  // 2. Ownership. A worker already holds its token (claimed PENDING →
+  //    UPLOADING inside the claim transaction). A direct caller reads or
+  //    creates the row and claims it by compare-and-set (./fence.ts).
+  let rep: BackupReplication;
+  let claim: ReplicationClaim;
+  if (workerClaim !== undefined && claimedRow !== null) {
+    rep = claimedRow;
+    claim = workerClaim;
+  } else {
+    await deps.prisma.backupReplication.createMany({
+      data: [{
         backupId,
-        destination: REPLICATION_DESTINATION
-      }
-    },
-    create: {
-      backupId,
-      destination: REPLICATION_DESTINATION,
-      status: "PENDING",
-      remoteFolderId: deps.folderId
-    },
-    update: {}
-  });
-
-  // Terminal states are no-ops. FAILED requires an admin action
-  // (`retryReplicationService`, Layer P) to transition back to PENDING.
-  if (rep.status === "COMPLETED") {
-    if (
-      typeof rep.remoteBinFileId === "string" &&
-      typeof rep.remoteManifestFileId === "string"
-    ) {
-      return {
-        outcome: "SKIPPED_ALREADY_COMPLETED",
-        remoteBinFileId: rep.remoteBinFileId,
-        remoteManifestFileId: rep.remoteManifestFileId
-      };
-    }
-    // Malformed row (COMPLETED without ids) — refuse quietly rather
-    // than escalate to FAILED; a Layer L reconciler can heal.
-    return {
-      outcome: "SKIPPED_ALREADY_COMPLETED",
-      remoteBinFileId: rep.remoteBinFileId ?? "",
-      remoteManifestFileId: rep.remoteManifestFileId ?? ""
-    };
+        destination: REPLICATION_DESTINATION,
+        status: "PENDING",
+        remoteFolderId: deps.folderId
+      }],
+      skipDuplicates: true
+    });
+    const read = await deps.prisma.backupReplication.findUniqueOrThrow({
+      where: { backupId_destination: { backupId, destination: REPLICATION_DESTINATION } }
+    });
+    const terminal = terminalResult(read);
+    if (terminal !== null) return terminal;
+    claim = await claimReplicationRow(deps.prisma, read, deps.now());
+    rep = { ...read, attemptCount: claim.attemptCount };
   }
-  if (rep.status === "FAILED") {
-    return {
-      outcome: "FAILED",
-      errorCode: rep.errorCode,
-      sanitizedMessage:
-        typeof rep.errorMessage === "string"
-          ? rep.errorMessage
-          : "FAILED: previous permanent failure",
-      attemptCount: rep.attemptCount
-    };
-  }
-
-  // 3. Transition to UPLOADING (short DB tx, no Drive I/O inside).
+  const owner = ownerExpectation(claim);
+  const nextAttemptCount = claim.attemptCount;
   const attemptedAt = deps.now();
-  const nextAttemptCount = rep.attemptCount + 1;
-  await deps.prisma.backupReplication.update({
-    where: { id: rep.id },
-    data: {
-      status: "UPLOADING",
-      uploadStartedAt: rep.uploadStartedAt ?? attemptedAt,
-      lastAttemptAt: attemptedAt,
-      attemptCount: nextAttemptCount,
-      errorCode: "NONE",
-      errorMessage: null,
-      nextRetryAt: null
-    }
-  });
+  const heartbeat = () =>
+    updateReplicationRowFenced(deps.prisma, owner, { lastAttemptAt: deps.now() });
 
   try {
     // ── 4. Local preflight ─────────────────────────────────────────
@@ -362,7 +382,7 @@ export async function replicateBackupToDrive(
 
     const binStat = await deps.files.stat(binAbs);
     if (binStat === null) {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "LOCAL_SOURCE_MISSING",
         sanitizedMessage:
           "LOCAL_SOURCE_MISSING: encrypted backup .bin absent from local storage",
@@ -370,7 +390,7 @@ export async function replicateBackupToDrive(
       });
     }
     if (binStat.size !== expectedBinSize) {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "LOCAL_SOURCE_CORRUPTED",
         sanitizedMessage:
           "LOCAL_SOURCE_CORRUPTED: local .bin size does not match Backup.sizeBytes",
@@ -378,8 +398,10 @@ export async function replicateBackupToDrive(
       });
     }
     const localSha = await deps.files.sha256(binAbs);
+    // Heartbeat after the (possibly long) local hash.
+    await heartbeat();
     if (localSha !== backup.contentSha256) {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "LOCAL_SOURCE_CORRUPTED",
         sanitizedMessage:
           "LOCAL_SOURCE_CORRUPTED: local .bin sha256 does not match Backup.contentSha256",
@@ -388,7 +410,7 @@ export async function replicateBackupToDrive(
     }
     const manifestStat = await deps.files.stat(manifestAbs);
     if (manifestStat === null) {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "LOCAL_SOURCE_MISSING",
         sanitizedMessage:
           "LOCAL_SOURCE_MISSING: signed manifest absent from local storage",
@@ -399,7 +421,7 @@ export async function replicateBackupToDrive(
     // ── 5. Idempotency check (§F.3) ────────────────────────────────
     const binIdemp = await checkRemoteArtifact(deps, backupId, "bin");
     if (binIdemp.state === "duplicate") {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "REMOTE_VERIFICATION_FAILED",
         sanitizedMessage:
           "REMOTE_VERIFICATION_FAILED: DUPLICATE_DETECTED for .bin at destination",
@@ -410,7 +432,7 @@ export async function replicateBackupToDrive(
       binIdemp.state === "found" &&
       binIdemp.metaMatches !== "match"
     ) {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "REMOTE_VERIFICATION_FAILED",
         sanitizedMessage:
           "REMOTE_VERIFICATION_FAILED: existing .bin metadata mismatch — worker will not overwrite",
@@ -443,7 +465,7 @@ export async function replicateBackupToDrive(
           expectedSize: expectedBinSize,
           producedAt: attemptedAt.toISOString()
         },
-        replicationRowId: rep.id,
+        owner,
         existingSessionUri: rep.uploadSessionUri,
         existingSessionExpiresAt: rep.uploadSessionExpiresAt,
         existingBytesSent: Number(rep.uploadBytesSent ?? 0),
@@ -461,7 +483,7 @@ export async function replicateBackupToDrive(
         binLocalMd5 !== null &&
         binRemoteMd5 !== binLocalMd5
       ) {
-        return await recordFailure(deps, rep.id, nextAttemptCount, {
+        return await recordFailure(deps, owner, nextAttemptCount, {
           errorCode: "REMOTE_CHECKSUM_MISMATCH",
           sanitizedMessage:
             "REMOTE_CHECKSUM_MISMATCH: Drive-reported MD5 differs from MD5 computed during upload",
@@ -469,7 +491,7 @@ export async function replicateBackupToDrive(
         });
       }
       if (binSize !== expectedBinSize) {
-        return await recordFailure(deps, rep.id, nextAttemptCount, {
+        return await recordFailure(deps, owner, nextAttemptCount, {
           errorCode: "REMOTE_SIZE_MISMATCH",
           sanitizedMessage:
             "REMOTE_SIZE_MISMATCH: Drive-reported size differs from uploaded size",
@@ -478,6 +500,9 @@ export async function replicateBackupToDrive(
       }
     }
 
+    // Heartbeat between the .bin and the manifest.
+    await heartbeat();
+
     // ── 7. Manifest upload path (reuse-or-upload) ─────────────────
     const manifestIdemp = await checkRemoteArtifact(
       deps,
@@ -485,7 +510,7 @@ export async function replicateBackupToDrive(
       "manifest"
     );
     if (manifestIdemp.state === "duplicate") {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "REMOTE_VERIFICATION_FAILED",
         sanitizedMessage:
           "REMOTE_VERIFICATION_FAILED: DUPLICATE_DETECTED for manifest at destination",
@@ -500,6 +525,9 @@ export async function replicateBackupToDrive(
       manifestSize = manifestIdemp.size;
       manifestRemoteMd5 = manifestIdemp.md5;
     } else {
+      // Fenced heartbeat immediately before creating a Drive object: an
+      // owner reclaimed while its lookup ran stops here, never uploads.
+      await heartbeat();
       const uploaded = await uploadManifest(deps, {
         backup: {
           id: backup.id,
@@ -516,7 +544,7 @@ export async function replicateBackupToDrive(
       manifestSize = uploaded.size;
       manifestRemoteMd5 = uploaded.md5Checksum;
       if (manifestSize !== manifestStat.size) {
-        return await recordFailure(deps, rep.id, nextAttemptCount, {
+        return await recordFailure(deps, owner, nextAttemptCount, {
           errorCode: "REMOTE_SIZE_MISMATCH",
           sanitizedMessage:
             "REMOTE_SIZE_MISMATCH: Drive-reported manifest size differs from uploaded size",
@@ -531,19 +559,17 @@ export async function replicateBackupToDrive(
     // long-running row can distinguish "still shipping bytes" from
     // "shipping done, checking Drive metadata". No Drive I/O in this tx.
     const uploadCompletedAt = deps.now();
-    await deps.prisma.backupReplication.update({
-      where: { id: rep.id },
-      data: {
-        status: "VERIFYING",
-        uploadCompletedAt,
-        remoteBinFileId: binFileId,
-        remoteManifestFileId: manifestFileId,
-        remoteFolderId: deps.folderId,
-        remoteBinSize: BigInt(binSize),
-        remoteManifestSize: BigInt(manifestSize),
-        remoteBinMd5: binRemoteMd5 ?? undefined,
-        remoteManifestMd5: manifestRemoteMd5 ?? undefined
-      }
+    await updateReplicationRowFenced(deps.prisma, owner, {
+      status: "VERIFYING",
+      uploadCompletedAt,
+      lastAttemptAt: uploadCompletedAt, // ownership heartbeat
+      remoteBinFileId: binFileId,
+      remoteManifestFileId: manifestFileId,
+      remoteFolderId: deps.folderId,
+      remoteBinSize: BigInt(binSize),
+      remoteManifestSize: BigInt(manifestSize),
+      remoteBinMd5: binRemoteMd5 ?? undefined,
+      remoteManifestMd5: manifestRemoteMd5 ?? undefined
     });
 
     // ── 9. METADATA_ONLY verify (§J.1). ────────────────────────────
@@ -561,7 +587,7 @@ export async function replicateBackupToDrive(
       expectedMimeType: BIN_MIME_TYPE
     });
     if (verifiedBin !== "ok") {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "REMOTE_VERIFICATION_FAILED",
         sanitizedMessage: `REMOTE_VERIFICATION_FAILED: ${verifiedBin}`,
         retryable: false
@@ -578,7 +604,7 @@ export async function replicateBackupToDrive(
       expectedMimeType: MANIFEST_MIME_TYPE
     });
     if (verifiedManifest !== "ok") {
-      return await recordFailure(deps, rep.id, nextAttemptCount, {
+      return await recordFailure(deps, owner, nextAttemptCount, {
         errorCode: "REMOTE_VERIFICATION_FAILED",
         sanitizedMessage: `REMOTE_VERIFICATION_FAILED: ${verifiedManifest}`,
         retryable: false
@@ -587,22 +613,19 @@ export async function replicateBackupToDrive(
 
     // ── 10. VERIFYING → COMPLETED (short DB tx, no Drive I/O). ────
     const completedAt = deps.now();
-    await deps.prisma.backupReplication.update({
-      where: { id: rep.id },
-      data: {
-        status: "COMPLETED",
-        // §J: METADATA_ONLY level. attestedContentSha256 stays NULL.
-        lastVerifyLevel: "METADATA_ONLY",
-        lastVerifiedAt: completedAt,
-        // Clear resumable-session state — the row no longer holds
-        // any bearer-equivalent capability.
-        uploadSessionUri: null,
-        uploadSessionExpiresAt: null,
-        uploadBytesSent: null,
-        errorCode: "NONE",
-        errorMessage: null,
-        nextRetryAt: null
-      }
+    await updateReplicationRowFenced(deps.prisma, owner, {
+      status: "COMPLETED",
+      // §J: METADATA_ONLY level. attestedContentSha256 stays NULL.
+      lastVerifyLevel: "METADATA_ONLY",
+      lastVerifiedAt: completedAt,
+      // Clear resumable-session state — the row no longer holds
+      // any bearer-equivalent capability.
+      uploadSessionUri: null,
+      uploadSessionExpiresAt: null,
+      uploadBytesSent: null,
+      errorCode: "NONE",
+      errorMessage: null,
+      nextRetryAt: null
     });
 
     return {
@@ -611,8 +634,45 @@ export async function replicateBackupToDrive(
       remoteManifestFileId: manifestFileId
     };
   } catch (err) {
-    return await handleThrown(deps, rep.id, nextAttemptCount, err);
+    return await handleThrown(deps, owner, nextAttemptCount, err);
   }
+}
+
+/** Terminal rows are no-ops for the direct path. */
+function terminalResult(rep: BackupReplication): ReplicateResult | null {
+  // Terminal states are no-ops. FAILED requires an admin action
+  // (`retryReplicationService`, Layer P) to transition back to PENDING.
+  if (rep.status === "COMPLETED") {
+    if (
+      typeof rep.remoteBinFileId === "string" &&
+      typeof rep.remoteManifestFileId === "string"
+    ) {
+      return {
+        outcome: "SKIPPED_ALREADY_COMPLETED",
+        remoteBinFileId: rep.remoteBinFileId,
+        remoteManifestFileId: rep.remoteManifestFileId
+      };
+    }
+    // Malformed row (COMPLETED without ids) — refuse quietly rather
+    // than escalate to FAILED; a Layer L reconciler can heal.
+    return {
+      outcome: "SKIPPED_ALREADY_COMPLETED",
+      remoteBinFileId: rep.remoteBinFileId ?? "",
+      remoteManifestFileId: rep.remoteManifestFileId ?? ""
+    };
+  }
+  if (rep.status === "FAILED") {
+    return {
+      outcome: "FAILED",
+      errorCode: rep.errorCode,
+      sanitizedMessage:
+        typeof rep.errorMessage === "string"
+          ? rep.errorMessage
+          : "FAILED: previous permanent failure",
+      attemptCount: rep.attemptCount
+    };
+  }
+  return null;
 }
 
 // ─── Bin upload (resumable, with crash-safe session persistence) ───────────
@@ -627,7 +687,7 @@ type BinUploadContext = {
     expectedSize: number;
     producedAt: string;
   };
-  replicationRowId: string;
+  owner: ReplicationRowExpectation;
   existingSessionUri: string | null;
   existingSessionExpiresAt: Date | null;
   existingBytesSent: number;
@@ -704,15 +764,13 @@ async function uploadBin(
     ctx.existingSessionExpiresAt === null ||
     ctx.existingSessionExpiresAt.getTime() <= deps.now().getTime()
   ) {
-    await deps.prisma.backupReplication.update({
-      where: { id: ctx.replicationRowId },
-      data: {
-        uploadSessionUri: sessionUri,
-        uploadSessionExpiresAt: new Date(
-          deps.now().getTime() + SESSION_URI_LIFETIME_MS
-        ),
-        uploadBytesSent: BigInt(confirmedBytes)
-      }
+    await updateReplicationRowFenced(deps.prisma, ctx.owner, {
+      uploadSessionUri: sessionUri,
+      uploadSessionExpiresAt: new Date(
+        deps.now().getTime() + SESSION_URI_LIFETIME_MS
+      ),
+      uploadBytesSent: BigInt(confirmedBytes),
+      lastAttemptAt: deps.now() // ownership heartbeat
     });
   }
 
@@ -734,6 +792,13 @@ async function uploadBin(
       localMd5Hash
     );
     hashedThroughByte = confirmedBytes;
+    // Re-prove ownership before the first Drive write of a resumed
+    // session: re-hashing the already-sent prefix can take a while, and a
+    // reclaimed / restored owner must not push another chunk to the
+    // shared session URI. Throws StaleReplicationRowError when fenced.
+    await updateReplicationRowFenced(deps.prisma, ctx.owner, {
+      lastAttemptAt: deps.now() // ownership heartbeat
+    });
   }
 
   let completion: PutChunkResult | null = alreadyComplete
@@ -808,9 +873,11 @@ async function uploadBin(
     }
     // Persist confirmed offset for crash-safety.
     confirmedBytes = result.confirmedBytes;
-    await deps.prisma.backupReplication.update({
-      where: { id: ctx.replicationRowId },
-      data: { uploadBytesSent: BigInt(confirmedBytes) }
+    // Ownership heartbeat: a live upload refreshes lastAttemptAt once per
+    // chunk, so the watchdog never reclaims it (see worker.ts).
+    await updateReplicationRowFenced(deps.prisma, ctx.owner, {
+      uploadBytesSent: BigInt(confirmedBytes),
+      lastAttemptAt: deps.now()
     });
     if (result.confirmedBytes === 0 && !isFinal) {
       // Drive rejected everything without an error status — refuse
@@ -837,6 +904,11 @@ async function uploadBin(
 
   // Inline factory so the two entry conditions above share the code.
   async function initFreshSession(): Promise<string> {
+    // Fenced heartbeat immediately before opening a session that will
+    // create a Drive object: a reclaimed owner stops here.
+    await updateReplicationRowFenced(deps.prisma, ctx.owner, {
+      lastAttemptAt: deps.now()
+    });
     const { sessionUri: uri } = await initResumableSession({
       http: deps.http,
       accessToken: deps.accessToken,
@@ -1114,7 +1186,7 @@ function manifestAppProperties(
 
 async function recordFailure(
   deps: ReplicateDeps,
-  replicationRowId: string,
+  owner: ReplicationRowExpectation,
   attemptCount: number,
   input: {
     errorCode: BackupReplicationErrorCode;
@@ -1124,18 +1196,15 @@ async function recordFailure(
   }
 ): Promise<ReplicateResult> {
   if (!input.retryable || isAttemptCapReached(attemptCount)) {
-    await deps.prisma.backupReplication.update({
-      where: { id: replicationRowId },
-      data: {
-        status: "FAILED",
-        errorCode: input.errorCode,
-        errorMessage: input.sanitizedMessage.slice(0, 512),
-        nextRetryAt: null,
-        // Do NOT clear uploadSessionUri here: a future admin retry
-        // may want to resume. It stays sensitive; the browser
-        // serializer keeps it hidden regardless of status.
-        lastAttemptAt: deps.now()
-      }
+    await updateReplicationRowFenced(deps.prisma, owner, {
+      status: "FAILED",
+      errorCode: input.errorCode,
+      errorMessage: input.sanitizedMessage.slice(0, 512),
+      nextRetryAt: null,
+      // Do NOT clear uploadSessionUri here: a future admin retry
+      // may want to resume. It stays sensitive; the browser
+      // serializer keeps it hidden regardless of status.
+      lastAttemptAt: deps.now()
     });
     return {
       outcome: "FAILED",
@@ -1150,15 +1219,12 @@ async function recordFailure(
     retryAfterSeconds: input.retryAfterSeconds ?? null,
     rand: deps.rand
   });
-  await deps.prisma.backupReplication.update({
-    where: { id: replicationRowId },
-    data: {
-      status: "RETRYABLE_FAILURE",
-      errorCode: input.errorCode,
-      errorMessage: input.sanitizedMessage.slice(0, 512),
-      nextRetryAt,
-      lastAttemptAt: deps.now()
-    }
+  await updateReplicationRowFenced(deps.prisma, owner, {
+    status: "RETRYABLE_FAILURE",
+    errorCode: input.errorCode,
+    errorMessage: input.sanitizedMessage.slice(0, 512),
+    nextRetryAt,
+    lastAttemptAt: deps.now()
   });
   return {
     outcome: "RETRYABLE",
@@ -1171,13 +1237,16 @@ async function recordFailure(
 
 async function handleThrown(
   deps: ReplicateDeps,
-  replicationRowId: string,
+  owner: ReplicationRowExpectation,
   attemptCount: number,
   err: unknown
 ): Promise<ReplicateResult> {
+  // 0. A stale row identity is never turned into failure bookkeeping —
+  //    the row now belongs to the post-restore state (./fence.ts).
+  if (err instanceof StaleReplicationRowError) throw err;
   // 1. Already-classified errors from Layer B/D/E use their fields.
   if (err instanceof GoogleDriveOperationError) {
-    return await recordFailure(deps, replicationRowId, attemptCount, {
+    return await recordFailure(deps, owner, attemptCount, {
       errorCode: err.code,
       sanitizedMessage: err.message,
       retryable: err.retryable
@@ -1192,7 +1261,7 @@ async function handleThrown(
       response: { status: err.status, data: {} }
     };
     const c = classifyGoogleError(synthetic);
-    return await recordFailure(deps, replicationRowId, attemptCount, {
+    return await recordFailure(deps, owner, attemptCount, {
       errorCode: c.code,
       sanitizedMessage:
         c.sanitizedMessage +
@@ -1203,14 +1272,14 @@ async function handleThrown(
   }
   // 3. Node fs error?
   if (isFsMissingError(err)) {
-    return await recordFailure(deps, replicationRowId, attemptCount, {
+    return await recordFailure(deps, owner, attemptCount, {
       errorCode: "LOCAL_SOURCE_MISSING",
       sanitizedMessage: "LOCAL_SOURCE_MISSING: filesystem error opening artifact",
       retryable: false
     });
   }
   // 4. Fallback — treat unknown as retryable UNKNOWN to be conservative.
-  return await recordFailure(deps, replicationRowId, attemptCount, {
+  return await recordFailure(deps, owner, attemptCount, {
     errorCode: "UNKNOWN",
     sanitizedMessage: "UNKNOWN: unclassified error during replication",
     retryable: true

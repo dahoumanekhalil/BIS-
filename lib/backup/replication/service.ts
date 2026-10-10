@@ -58,6 +58,7 @@ import {
   getGoogleDriveClient,
   getResolvedGoogleDriveHttpTimeoutMs
 } from "./drive-client";
+import { boundedDriveApi, withDeadline } from "./drive-timeout";
 import { resolveGoogleDriveFolder, type DriveFolderApi } from "./folder";
 import { defaultHttpClient, type HttpClient } from "./http";
 import {
@@ -85,6 +86,11 @@ import {
 import { REPLICATION_DESTINATION } from "./uploader";
 import { GoogleDriveOperationError } from "./errors";
 import { classifyGoogleError } from "./classifier";
+import {
+  StaleReplicationRowError,
+  rekeyFailedReplicationRowForRetry,
+  updateReplicationRowFenced
+} from "./fence";
 
 // ─── Public types ─────────────────────────────────────────────────────────
 
@@ -359,27 +365,38 @@ export async function retryReplicationService(input: {
       );
     }
 
-    // Reset FAILED's attempt count so the backoff cap does not
-    // immediately re-fire. RETRYABLE_FAILURE preserves attemptCount
-    // (the row was already re-attempting).
+    // Compare-and-set on exactly the state read (./fence.ts): a row that
+    // was rehydrated, claimed, completed, restored or retried in between
+    // matches nothing → STATE_CONFLICT, nothing written.
+    //   RETRYABLE_FAILURE → PENDING, attemptCount preserved (the row was
+    //     already re-attempting).
+    //   FAILED → PENDING with attemptCount RESET to 0 so the backoff cap
+    //     does not immediately re-fire. Resetting the counter would let a
+    //     pre-retry ownership token match again, so the row is re-keyed
+    //     (new id) instead of updated in place.
     const attemptResetTo =
       rep.status === "FAILED" ? 0 : rep.attemptCount;
-    await prisma.backupReplication.update({
-      where: { id: rep.id },
-      data: {
-        status: "PENDING",
-        attemptCount: attemptResetTo,
-        errorCode: "NONE",
-        errorMessage: null,
-        nextRetryAt: null
-      }
-    });
+    let currentId = rep.id;
+    if (rep.status === "FAILED") {
+      currentId = await rekeyFailedReplicationRowForRetry(prisma, rep);
+    } else {
+      await updateReplicationRowFenced(
+        prisma,
+        { id: rep.id, status: "RETRYABLE_FAILURE", attemptCount: rep.attemptCount },
+        {
+          status: "PENDING",
+          errorCode: "NONE",
+          errorMessage: null,
+          nextRetryAt: null
+        }
+      );
+    }
 
     await audit({
       userId: input.actor.id,
       action: "backup.replication.retry",
       entity: "BackupReplication",
-      entityId: rep.id,
+      entityId: currentId,
       meta: {
         operationId,
         backupId,
@@ -387,6 +404,7 @@ export async function retryReplicationService(input: {
         nextStatus: "PENDING",
         previousAttemptCount: rep.attemptCount,
         nextAttemptCount: attemptResetTo,
+        ...(currentId !== rep.id ? { previousReplicationId: rep.id } : {}),
         actorRole: input.actor.role
       }
     });
@@ -546,7 +564,7 @@ export async function reconcileRemoteService(input: {
 
       const deps: ReconcileReplicationDeps = {
         prisma,
-        drive: getGoogleDriveClient(),
+        drive: boundedDriveApi(getGoogleDriveClient(), loadGoogleDriveConfig().httpTimeoutMs),
         now: () => new Date()
       };
       const before = { status: rep.status, errorCode: rep.errorCode };
@@ -648,9 +666,9 @@ export type RemoteRestoreDriveDeps = {
 async function buildRemoteRestoreDriveDeps(): Promise<RemoteRestoreDriveDeps> {
   const cfg = loadGoogleDriveConfig();
   return {
-    drive: getGoogleDriveClient(),
+    drive: boundedDriveApi(getGoogleDriveClient(), cfg.httpTimeoutMs),
     http: defaultHttpClient(),
-    accessToken: await getGoogleDriveAccessToken(),
+    accessToken: await withDeadline(getGoogleDriveAccessToken(), cfg.httpTimeoutMs, "Google OAuth access-token request"),
     folderIdFromEnv: cfg.folderIdFromEnv,
     httpTimeoutMs: getResolvedGoogleDriveHttpTimeoutMs() ?? 90_000
   };
@@ -1018,7 +1036,7 @@ export async function bootstrapDriveFolderService(input: {
         );
       }
 
-      const drive = getGoogleDriveClient();
+      const drive = boundedDriveApi(getGoogleDriveClient(), cfg.httpTimeoutMs);
       let resolved: { folderId: string; source: "env" | "db" | "marker" };
       try {
         resolved = await resolveGoogleDriveFolder({
@@ -1135,7 +1153,17 @@ async function runOrCatch<T>(
   try {
     const value = await body();
     return { ok: true, operationId, ...value };
-  } catch (err) {
+  } catch (caught) {
+    // The row was replaced under us (a local restore re-keyed it — see
+    // ./fence.ts). Nothing was written; the caller re-reads current state.
+    const err =
+      caught instanceof StaleReplicationRowError
+        ? new ReplicationServiceError(
+            "STATE_CONFLICT",
+            PUBLIC_MESSAGE.STATE_CONFLICT,
+            "stale replication row identity"
+          )
+        : caught;
     if (err instanceof ReplicationServiceError) {
       // Denied-attempt audit path.
       const suffix = err.code === "UNAUTHORIZED" ? "denied" : "failure";
@@ -1205,7 +1233,7 @@ async function buildVerifyDeps(): Promise<VerifyRemoteDeps> {
     where: { id: "google_drive" },
     select: { folderId: true, folderMarker: true }
   });
-  const drive = getGoogleDriveClient();
+  const drive = boundedDriveApi(getGoogleDriveClient(), cfg.httpTimeoutMs);
   const resolved = await resolveGoogleDriveFolder({
     drive,
     folderIdFromEnv: cfg.folderIdFromEnv,
@@ -1216,7 +1244,7 @@ async function buildVerifyDeps(): Promise<VerifyRemoteDeps> {
     prisma,
     drive,
     http: defaultHttpClient(),
-    accessToken: await getGoogleDriveAccessToken(),
+    accessToken: await withDeadline(getGoogleDriveAccessToken(), cfg.httpTimeoutMs, "Google OAuth access-token request"),
     folderId: resolved.folderId,
     stagingRoot,
     now: () => new Date(),

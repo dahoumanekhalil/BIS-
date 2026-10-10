@@ -353,8 +353,11 @@ describe("retryReplicationService", () => {
         assert.equal(r.previousStatus, "FAILED");
         assert.equal(r.nextStatus, "PENDING");
       }
+      // R-2: a FAILED retry resets the attempt counter, so the row is
+      // re-keyed (new id) — a pre-retry ownership token can never match.
+      assert.equal(await prisma.backupReplication.findUnique({ where: { id: replicationId } }), null);
       const row = await prisma.backupReplication.findUnique({
-        where: { id: replicationId }
+        where: { backupId_destination: { backupId, destination: "GOOGLE_DRIVE" } }
       });
       assert.equal(row!.status, "PENDING");
       assert.equal(row!.attemptCount, 0);

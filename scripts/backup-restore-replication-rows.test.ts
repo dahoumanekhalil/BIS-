@@ -94,7 +94,7 @@ before(async () => {
   assert.notEqual(process.env.NODE_ENV, "production", "never in production");
   const server = new URL(serverUrl);
   assert.ok(["localhost", "127.0.0.1"].includes(server.hostname), "loopback server only");
-  assert.ok(!/^\/getplus_summit_2026_dr/.test(server.pathname), "never against a DR database");
+  assert.ok(!/^\/getplus_summit_2026/.test(server.pathname), "never against a dev / DR database");
 
   tmp = await fs.mkdtemp(path.join(os.tmpdir(), "bis-r1-"));
   admin = new PrismaClient({ datasources: { db: { url: serverUrl } } });
@@ -216,7 +216,14 @@ describe("with replication rows present (production after enabling Drive)", () =
     // B — B1's row preserved verbatim; B3 + earlier-safety rows dropped with their Backups.
     const after = await db.backupReplication.findMany();
     assert.equal(after.length, 1);
-    assert.deepEqual(after[0], before, "B1 replication row preserved field-for-field");
+    assert.deepEqual(
+      { ...after[0], id: null, updatedAt: null },
+      { ...before, id: null, updatedAt: null },
+      "B1 replication row preserved field-for-field"
+    );
+    // R-2: re-keyed, so any writer holding the pre-restore id is fenced off.
+    assert.notEqual(after[0]!.id, before.id, "re-inserted under a new id");
+    r1Id = after[0]!.id;
     assert.equal(await db.backup.findUnique({ where: { id: b3 } }), null, "B3 is not in the snapshot");
     // The worker's self-heal predicate (worker.ts) must not see B1 again → no
     // duplicate enqueue; only VERIFIED backups that genuinely lack a row.
@@ -247,7 +254,7 @@ describe("with replication rows present (production after enabling Drive)", () =
     await db.backupReplication.update({ where: { id: r1Id }, data: { attestedContentSha256: "f".repeat(64) } });
     const r = await restoreMod.runRestore({ actor, backupId: b1, confirmationPhrase: phrase(b1), adminPassword: PASSWORD });
     assert.equal(r.code, "OK", JSON.stringify(r));
-    const row = await db.backupReplication.findUniqueOrThrow({ where: { id: r1Id } });
+    const row = await db.backupReplication.findUniqueOrThrow({ where: { backupId_destination: { backupId: b1, destination: "GOOGLE_DRIVE" } } });
     assert.equal(row.status, "COMPLETED", "remote copy state kept");
     assert.equal(row.attestedContentSha256, null);
     assert.equal(row.lastVerifyLevel, "NONE");

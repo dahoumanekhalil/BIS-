@@ -43,6 +43,11 @@ import { GoogleDriveOperationError } from "./errors";
 import type { DriveFolderApi } from "./folder";
 import { assertSafeFileId } from "./download";
 import { REPLICATION_DESTINATION } from "./uploader";
+import {
+  completedExpectation,
+  updateReplicationRowFenced,
+  type ReplicationRowExpectation
+} from "./fence";
 
 // ─── Public types ─────────────────────────────────────────────────────────
 
@@ -99,6 +104,8 @@ export async function reconcileReplicationRemote(
   if (rep.status !== "COMPLETED") {
     return { outcome: "SKIPPED_NOT_COMPLETED", status: rep.status };
   }
+  // Every write below is fenced on the COMPLETED state just read (./fence.ts).
+  const expect = completedExpectation(rep);
   if (
     typeof rep.remoteBinFileId !== "string" ||
     typeof rep.remoteManifestFileId !== "string"
@@ -107,7 +114,7 @@ export async function reconcileReplicationRemote(
     // break. Refuse to touch it — but do NOT try to invent state.
     return await recordDriveError(
       deps,
-      replicationId,
+      expect,
       "REMOTE_VERIFICATION_FAILED",
       "REMOTE_VERIFICATION_FAILED: row is COMPLETED but remote file ids are absent"
     );
@@ -123,7 +130,7 @@ export async function reconcileReplicationRemote(
   if (binResult.state === "error") {
     return await recordDriveError(
       deps,
-      replicationId,
+      expect,
       binResult.code,
       binResult.sanitizedMessage
     );
@@ -132,7 +139,7 @@ export async function reconcileReplicationRemote(
   if (manifestResult.state === "error") {
     return await recordDriveError(
       deps,
-      replicationId,
+      expect,
       manifestResult.code,
       manifestResult.sanitizedMessage
     );
@@ -157,13 +164,10 @@ export async function reconcileReplicationRemote(
     // the replication tree originates from `classifyGoogleError` —
     // this branch is the sole place a message is composed inline,
     // and that inline-safety property is what makes it safe.
-    await deps.prisma.backupReplication.update({
-      where: { id: replicationId },
-      data: {
-        errorCode: "REMOTE_MISSING",
-        errorMessage: `REMOTE_MISSING: ${which} absent or trashed on Drive`.slice(0, 512),
-        lastVerifiedAt: deps.now()
-      }
+    await updateReplicationRowFenced(deps.prisma, expect, {
+      errorCode: "REMOTE_MISSING",
+      errorMessage: `REMOTE_MISSING: ${which} absent or trashed on Drive`.slice(0, 512),
+      lastVerifiedAt: deps.now()
     });
     return {
       outcome: "REMOTE_MISSING",
@@ -176,20 +180,16 @@ export async function reconcileReplicationRemote(
   // lastVerifyLevel / attestedContentSha256 — those are the province
   // of the Layer H verify services.
   if (rep.errorCode === "REMOTE_MISSING") {
-    await deps.prisma.backupReplication.update({
-      where: { id: replicationId },
-      data: {
-        errorCode: "NONE",
-        errorMessage: null,
-        lastVerifiedAt: deps.now()
-      }
+    await updateReplicationRowFenced(deps.prisma, expect, {
+      errorCode: "NONE",
+      errorMessage: null,
+      lastVerifiedAt: deps.now()
     });
   } else {
     // Even without a state change, bump `lastVerifiedAt` so an operator
     // can see that a reconcile ran.
-    await deps.prisma.backupReplication.update({
-      where: { id: replicationId },
-      data: { lastVerifiedAt: deps.now() }
+    await updateReplicationRowFenced(deps.prisma, expect, {
+      lastVerifiedAt: deps.now()
     });
   }
   return {
@@ -251,17 +251,14 @@ async function probeFile(
 
 async function recordDriveError(
   deps: ReconcileReplicationDeps,
-  replicationId: string,
+  expect: ReplicationRowExpectation,
   code: BackupReplicationErrorCode,
   sanitizedMessage: string
 ): Promise<ReconcileReplicationResult> {
-  await deps.prisma.backupReplication.update({
-    where: { id: replicationId },
-    data: {
-      errorCode: code,
-      errorMessage: sanitizedMessage.slice(0, 512),
-      lastVerifiedAt: deps.now()
-    }
+  await updateReplicationRowFenced(deps.prisma, expect, {
+    errorCode: code,
+    errorMessage: sanitizedMessage.slice(0, 512),
+    lastVerifiedAt: deps.now()
   });
   return {
     outcome: "DRIVE_ERROR",
