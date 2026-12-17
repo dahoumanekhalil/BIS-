@@ -291,7 +291,10 @@ export function RestoreFromDriveButton({ backupId }: { backupId: string }) {
                   setState({
                     kind: "ok",
                     opId: r.operationId,
-                    msg: `Résultat : ${r.outcome}`
+                    msg:
+                      r.targetMarkerCleared === false
+                        ? `Résultat : ${r.outcome} — ATTENTION : le marqueur de cible de restauration n’a pas pu être retiré ; retirez-le avant toute mise en service de cette base.`
+                        : `Résultat : ${r.outcome}`
                   });
                   router.refresh();
                 }
@@ -320,6 +323,46 @@ export function RestoreFromDriveButton({ backupId }: { backupId: string }) {
       {state.kind === "err" && <InlineError err={state.err} />}
       {state.kind === "ok" && (
         <InlineSuccess msg={state.msg} opId={state.opId} />
+      )}
+    </div>
+  );
+}
+
+// ─── Restore from Drive on a fresh DR restore target ──────────────────────
+//
+// A designated restore target has no local Backup row (and so no backup
+// detail page) for the backup being recovered: the operator names it by
+// id. The shape check is UX only — the server action re-validates, and
+// the service enforces RBAC, re-auth and the restore-target guard.
+
+const BACKUP_ID_SHAPE = /^c[a-z0-9]{24}$/;
+
+export function RestoreFromDriveByIdPanel() {
+  const [backupId, setBackupId] = useState("");
+  const trimmed = backupId.trim();
+  return (
+    <div className="space-y-3">
+      <label className="block">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-ink/60">
+          Identifiant de la sauvegarde distante
+        </span>
+        <input
+          type="text"
+          autoComplete="off"
+          spellCheck={false}
+          maxLength={25}
+          value={backupId}
+          onChange={(e) => setBackupId(e.target.value)}
+          placeholder="c…"
+          className="mt-1 w-full rounded-btn border border-line bg-white px-2 py-1 font-mono text-[12px] text-ink"
+        />
+      </label>
+      {BACKUP_ID_SHAPE.test(trimmed) ? (
+        <RestoreFromDriveButton key={trimmed} backupId={trimmed} />
+      ) : (
+        <p className="text-[11.5px] text-ink/50">
+          Saisissez l’identifiant (25 caractères) de la sauvegarde à récupérer depuis Google Drive.
+        </p>
       )}
     </div>
   );

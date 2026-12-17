@@ -14,7 +14,9 @@
 
 import { PrismaClient, AdminRole, AdminStatus } from "@prisma/client";
 import { promises as fs } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { hashPassword } from "../lib/admin/password";
+import { assertDrDatabaseTarget } from "./dr-nonprod-guard";
 
 // DR label guard — the DR .env.dr file sets DR_ENVIRONMENT_LABEL=DR-NONPROD.
 if (process.env.DR_ENVIRONMENT_LABEL !== "DR-NONPROD") {
@@ -24,6 +26,9 @@ if (process.env.DR_ENVIRONMENT_LABEL !== "DR-NONPROD") {
   );
   process.exit(1);
 }
+// Second, independent guard: the label alone is not enough — refuse unless
+// DATABASE_URL itself points at the isolated DR database.
+assertDrDatabaseTarget();
 
 const DR_PREFIX = "DR_VALIDATION";
 const EVENT_SLUG = `dr-validation-event-001`;
@@ -31,11 +36,15 @@ const PARTICIPANT_COUNT = 7;
 const SPEAKER_COUNT = 3;
 const SESSION_COUNT = 2;
 const SUPER_ADMIN_EMAIL = "dr-operator@dr-nonprod.local";
-const SUPER_ADMIN_PASSWORD = `${DR_PREFIX}_OPERATOR_PASSWORD_${Date.now()}`;
+// 192-bit CSPRNG secret. Never derive a credential from a timestamp — the
+// creation time is recoverable (row createdAt, file mtimes, baseline
+// `generatedAt`), which made the previous value guessable.
+const SUPER_ADMIN_PASSWORD = randomBytes(24).toString("base64url");
 
 async function main(): Promise<void> {
   const prisma = new PrismaClient();
   try {
+    await assertDrDatabaseTarget(prisma);
     // 1. Event (parent of participants / speakers / sessions).
     const event = await prisma.event.upsert({
       where: { slug: EVENT_SLUG },
@@ -203,6 +212,9 @@ async function main(): Promise<void> {
 
     // Dump the operator's clear-text password ONCE to a protected local file
     // outside the repo. Only ever written when we create the operator row.
+    // NOTE: `mode: 0o600` is ignored on Windows — protection there comes from
+    // the hardened, inheritance-protected ACL on C:\bis-dr-nonprod (SYSTEM,
+    // Administrators, owner only), which new files inherit.
     if (!existingAdmin) {
       await fs.writeFile(
         "C:\\bis-dr-nonprod\\dr-operator-password",
@@ -228,11 +240,9 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
+  // Name only — Prisma error messages can embed connection details.
   process.stderr.write(
-    "DR seed failed: " +
-      (err instanceof Error ? err.constructor.name : "unknown") +
-      "\n" +
-      (err instanceof Error && err.message ? err.message + "\n" : "")
+    "DR seed failed: " + (err instanceof Error ? err.constructor.name : "unknown") + "\n"
   );
   process.exit(1);
 });

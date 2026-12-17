@@ -82,7 +82,7 @@ export function AuthExperience({
         </div>
 
         <p className="mt-8 text-center text-[11px] uppercase tracking-[0.22em] text-ink/40">
-          15 · 17 Novembre 2027 · CIC Alger
+          3 · 5 Janvier 2027 · SAFEX Alger
         </p>
       </div>
     </section>
@@ -394,8 +394,8 @@ function BrandPanelContent({
 
       {/* Bottom soft strip — no divider, just spaced with muted color */}
       <div className="mt-10 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-[0.24em] text-white/50">
-        <span>15 · 17 Nov 2027</span>
-        <span className="hidden sm:inline">CIC Alger</span>
+        <span>3 · 5 Jan 2027</span>
+        <span className="hidden sm:inline">SAFEX Alger</span>
       </div>
     </div>
   );

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { processQueue } from "@/lib/email/worker";
 import { timingSafeStringEquals } from "@/lib/email/crypto";
+import { safeErr } from "@/lib/log-safe";
 
 // Force this route to run in the Node.js runtime — the worker uses
 // PostgreSQL row-locking via prisma.$queryRaw and depends on the
@@ -46,7 +47,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, ...result });
   } catch (err) {
     // eslint-disable-next-line no-console
-    console.error("[email.tick] unexpected error", err instanceof Error ? err.message : err);
+    console.error("[email.tick] unexpected error", safeErr(err));
     return NextResponse.json(
       { ok: false, message: "Worker tick failed." },
       { status: 500 }

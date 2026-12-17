@@ -20,6 +20,7 @@ import {
 } from "@/lib/email/templates/branding";
 import { sendAdminTestEmail } from "@/lib/email/triggers/admin";
 import { EMAIL_TEMPLATES } from "@/lib/admin/email-templates";
+import { safeErr } from "@/lib/log-safe";
 
 // ─── Admin server actions for /admin/settings/email/templates ───────────
 //
@@ -213,7 +214,7 @@ export async function saveTemplateAction(
     };
   } catch (err) {
     // eslint-disable-next-line no-console
-    console.error("[templates.save] failed", err instanceof Error ? err.message : err);
+    console.error("[templates.save] failed", safeErr(err));
     return { status: "error", message: "Enregistrement impossible." };
   }
 }

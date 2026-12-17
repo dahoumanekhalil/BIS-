@@ -7,8 +7,8 @@ function summitStatus(): {
   tone: "upcoming" | "live" | "ended";
 } {
   const now = Date.now();
-  const start = new Date("2027-11-15T08:00:00Z").getTime();
-  const end = new Date("2027-11-17T20:00:00Z").getTime();
+  const start = new Date("2027-01-03T08:00:00Z").getTime();
+  const end = new Date("2027-01-05T20:00:00Z").getTime();
   if (now < start) return { label: "Upcoming", tone: "upcoming" };
   if (now > end) return { label: "Ended", tone: "ended" };
   return { label: "Live", tone: "live" };

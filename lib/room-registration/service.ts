@@ -1,5 +1,7 @@
 import "server-only";
 
+import { safeErr } from "@/lib/log-safe";
+
 import {
   AccessPointType,
   Prisma,
@@ -346,7 +348,7 @@ function catchToErr(e: unknown): ServiceResult<never> {
     return { ok: false, code: e.code, message: e.message };
   }
   // eslint-disable-next-line no-console
-  console.error("[room-registration] unexpected error", e);
+  console.error("[room-registration] unexpected error", safeErr(e));
   return {
     ok: false,
     code: "INTERNAL_ERROR",

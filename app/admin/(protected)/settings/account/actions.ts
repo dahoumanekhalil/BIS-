@@ -9,8 +9,16 @@ import {
   requireAdmin,
   revokeOtherAdminSessions
 } from "@/lib/admin/auth";
-import { hashPassword, verifyPassword } from "@/lib/admin/password";
+import { hashPassword, MAX_ADMIN_PASSWORD_LEN, verifyPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
+import {
+  ADMIN_REAUTH_FAILS_PER_ACTOR,
+  THROTTLED_MESSAGE,
+  adminReauthKey,
+  isBlocked,
+  record,
+  reset
+} from "@/lib/rate-limit";
 
 // Self-service admin account settings. Authorization here is deliberately
 // `requireAdmin()` and NOT `requirePermission(...)`: every authenticated
@@ -49,7 +57,8 @@ const passwordSchema = z
   .object({
     currentPassword: z
       .string()
-      .min(1, "Mot de passe actuel requis."),
+      .min(1, "Mot de passe actuel requis.")
+      .max(MAX_ADMIN_PASSWORD_LEN, "Mot de passe trop long."),
     newPassword: z
       .string()
       .min(MIN_PASSWORD_LEN, `Le nouveau mot de passe doit contenir au moins ${MIN_PASSWORD_LEN} caractères.`)
@@ -193,7 +202,21 @@ export async function changePasswordAction(
       message: "Session invalide. Reconnectez-vous."
     };
   }
+  // Shared per-admin re-auth throttle (same bucket as the restore
+  // re-auth), checked before scrypt.
+  const reauthKey = adminReauthKey(admin.user.id);
+  if (isBlocked(reauthKey, ADMIN_REAUTH_FAILS_PER_ACTOR)) {
+    await audit({
+      userId: admin.user.id,
+      action: "account.password.change.failed",
+      entity: "AdminUser",
+      entityId: admin.user.id,
+      meta: { reason: "rate_limited" }
+    });
+    return { status: "error", message: THROTTLED_MESSAGE };
+  }
   if (!verifyPassword(currentPassword, row.passwordHash)) {
+    record(reauthKey);
     // Do NOT reveal via field-level error whether the account exists.
     // Log the failure so brute-force attempts are auditable.
     await audit({
@@ -210,6 +233,8 @@ export async function changePasswordAction(
     };
   }
 
+  reset(reauthKey);
+
   await prisma.adminUser.update({
     where: { id: admin.user.id },
     data: { passwordHash: hashPassword(newPassword) }
@@ -220,7 +245,22 @@ export async function changePasswordAction(
   // password must lock those sessions out. Keeps THIS request's session
   // alive so the actor's own tab stays authenticated.
   const currentToken = await readSessionToken();
-  const revoked = await revokeOtherAdminSessions(admin.user.id, currentToken);
+  // The password is already changed, so a revocation failure does not
+  // fail the request — but it is audited and the user is told, because
+  // "change my password" is how admins expect to evict an intruder.
+  let revoked: number | null;
+  try {
+    revoked = await revokeOtherAdminSessions(admin.user.id, currentToken);
+  } catch {
+    revoked = null;
+    await audit({
+      userId: admin.user.id,
+      action: "account.sessions.revoke_others.failure",
+      entity: "AdminUser",
+      entityId: admin.user.id,
+      meta: { reason: "database_error", trigger: "password_change" }
+    });
+  }
 
   await audit({
     userId: admin.user.id,
@@ -228,11 +268,69 @@ export async function changePasswordAction(
     entity: "AdminUser",
     entityId: admin.user.id,
     // Session-count is not sensitive; the raw tokens never leave auth.ts.
-    meta: { otherSessionsRevoked: revoked }
+    meta: { otherSessionsRevoked: revoked, sessionRevocationFailed: revoked === null }
   });
 
   revalidatePath("/admin/settings/account");
-  return { status: "success", message: "Mot de passe mis à jour." };
+  return {
+    status: "success",
+    message:
+      revoked === null
+        ? "Mot de passe mis à jour, mais les autres sessions n’ont pas pu être déconnectées — utilisez « Déconnecter les autres sessions »."
+        : "Mot de passe mis à jour."
+  };
+}
+
+/**
+ * Sign out every OTHER session of the current admin.
+ *
+ * Deliberately needs no password: it requires a valid current session,
+ * only ever deletes sessions of the caller's OWN account, and never the
+ * current one. This is the escape hatch for a hijacked session that keeps
+ * the shared per-admin re-auth bucket full (which would otherwise throttle
+ * the password-change path, the only other self-service revocation).
+ */
+export async function signOutOtherSessionsAction(): Promise<AccountActionState> {
+  const admin = await requireAdmin();
+  const currentToken = await readSessionToken();
+  if (!currentToken) {
+    // Never fall through to `revokeOtherAdminSessions(id, null)`, which
+    // would delete every session including this one.
+    return { status: "error", message: "Session introuvable — reconnectez-vous." };
+  }
+  let revoked: number;
+  try {
+    revoked = await revokeOtherAdminSessions(admin.user.id, currentToken);
+  } catch {
+    // This is an incident-response control: never report success when
+    // the other sessions may still be valid.
+    await audit({
+      userId: admin.user.id,
+      action: "account.sessions.revoke_others.failure",
+      entity: "AdminUser",
+      entityId: admin.user.id,
+      meta: { reason: "database_error" }
+    });
+    return {
+      status: "error",
+      message: "Échec de la déconnexion des autres sessions — réessayez."
+    };
+  }
+  await audit({
+    userId: admin.user.id,
+    action: "account.sessions.revoke_others",
+    entity: "AdminUser",
+    entityId: admin.user.id,
+    meta: { otherSessionsRevoked: revoked }
+  });
+  revalidatePath("/admin/settings/account");
+  return {
+    status: "success",
+    message:
+      revoked === 0
+        ? "Aucune autre session active."
+        : `${revoked} autre(s) session(s) déconnectée(s).`
+  };
 }
 
 // NOTE: a "use server" file may only export async functions, so the initial

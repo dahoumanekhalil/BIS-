@@ -7,8 +7,15 @@ import { AdminRole, Prisma, PrismaClient } from "@prisma/client";
 
 import { prisma } from "@/lib/db";
 import { canWithOverrides } from "@/lib/admin/rbac";
-import { verifyPassword } from "@/lib/admin/password";
+import { MAX_ADMIN_PASSWORD_LEN, verifyPassword } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
+import {
+  ADMIN_REAUTH_FAILS_PER_ACTOR,
+  adminReauthKey,
+  isBlocked,
+  record,
+  reset
+} from "@/lib/rate-limit";
 
 import {
   loadBackupSubkeys,
@@ -52,6 +59,11 @@ import { BackupServiceError, type Actor } from "./service";
 //   • The RestoreOperation, safety Backup, and source Backup rows are
 //     preserved across the destructive boundary (upserted after the row
 //     wipe) so the audit chain survives the operation that wiped it.
+//   • Google Drive replication rows (excluded from backup content) are
+//     carried across the destructive boundary inside the same
+//     transaction: kept for every Backup that exists after the restore,
+//     never orphaned, FK left RESTRICT, no Drive I/O. See
+//     applyRestoreDestructively.
 //   • Only ONE restore can run at a time. Enforced via a check-then-
 //     insert-then-re-check sequence: (1) refuse if any Backup is
 //     PENDING/RUNNING OR any RestoreOperation is INITIATED/PREFLIGHT/
@@ -75,10 +87,10 @@ import { BackupServiceError, type Actor } from "./service";
 //     accessible to Prisma at runtime. A true staged-then-promoted
 //     restore would need infrastructure the project does not yet have.
 //     Documented in the review.
-//   • Automatic rollback via safety backup on post-restore-verify
-//     failure — the operator triggers a follow-up restore explicitly.
-//     Auto-rollback risks compounding damage if the safety backup itself
-//     is somehow degraded.
+//   • Automatic rollback via safety backup after a failure that happens
+//     AFTER commit — the operator triggers a follow-up restore
+//     explicitly. (The post-restore row-count verification itself runs
+//     inside the destructive transaction, so its failure rolls back.)
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
@@ -101,6 +113,7 @@ export type RestoreFailureCode =
   | "INVALID_INPUT"
   | "NOT_FOUND"
   | "CONFIRMATION_INVALID"
+  | "RATE_LIMITED"
   | "CONCURRENCY_CONFLICT"
   | "VERIFICATION_FAILED"
   | "SCHEMA_INCOMPATIBLE"
@@ -139,6 +152,7 @@ const PUBLIC_MESSAGE: Record<RestoreFailureCode | "OK", string> = {
   INVALID_INPUT: "Entrée invalide.",
   NOT_FOUND: "Sauvegarde introuvable.",
   CONFIRMATION_INVALID: "Confirmation ou mot de passe invalide.",
+  RATE_LIMITED: "Trop de tentatives — veuillez réessayer plus tard.",
   CONCURRENCY_CONFLICT:
     "Une autre opération de sauvegarde ou de restauration est déjà en cours.",
   VERIFICATION_FAILED:
@@ -202,6 +216,28 @@ function loadRestoreTimeoutMs(): number {
 // ─── Orchestrator ───────────────────────────────────────────────────────────
 
 /**
+ * The exact confirmation phrase an operator must type to restore
+ * `backupId`. Single source of truth for `runRestore` and for the
+ * remote-restore pre-flight in `lib/backup/replication/service.ts`.
+ */
+export function restoreConfirmationPhrase(backupId: string): string {
+  return `RESTORE ${backupId.slice(0, 8)}`;
+}
+
+/**
+ * Restore re-authentication uses the shared per-admin re-auth bucket
+ * (`lib/rate-limit` adminReauthKey — also used by the local restore,
+ * the remote-restore pre-flight and the account password change), so
+ * no surface gives a stolen session a fresh guess budget. Checked
+ * BEFORE scrypt, so a throttled actor cannot keep the event loop busy.
+ */
+export const RESTORE_REAUTH_FAILS_PER_ACTOR = ADMIN_REAUTH_FAILS_PER_ACTOR;
+
+export function restoreReauthRateKey(actorId: string): string {
+  return adminReauthKey(actorId);
+}
+
+/**
  * Run a full restore. Blocks until either the restore commits or the
  * pipeline fails safely. NEVER throws — all outcomes are returned via
  * the `RestoreResult` sanitized shape. Internal detail lands in the
@@ -226,25 +262,35 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
     }
 
     // ── 2. INPUT VALIDATION ─────────────────────────────────────────
-    if (!CUID_RE.test(opts.backupId)) {
+    if (typeof opts.backupId !== "string" || !CUID_RE.test(opts.backupId)) {
       throw new BackupRestoreError(
         "INVALID_INPUT",
         PUBLIC_MESSAGE.INVALID_INPUT,
         "backupId shape"
       );
     }
-    if (typeof opts.confirmationPhrase !== "string" || opts.confirmationPhrase.length === 0) {
+    // Same bounds as the remote-restore input schema (phrase ≤ 200,
+    // password ≤ 1024) so both entry points validate identically.
+    if (
+      typeof opts.confirmationPhrase !== "string" ||
+      opts.confirmationPhrase.length === 0 ||
+      opts.confirmationPhrase.length > 200
+    ) {
       throw new BackupRestoreError(
         "CONFIRMATION_INVALID",
         PUBLIC_MESSAGE.CONFIRMATION_INVALID,
-        "empty phrase"
+        "empty or oversized phrase"
       );
     }
-    if (typeof opts.adminPassword !== "string" || opts.adminPassword.length === 0) {
+    if (
+      typeof opts.adminPassword !== "string" ||
+      opts.adminPassword.length === 0 ||
+      opts.adminPassword.length > MAX_ADMIN_PASSWORD_LEN
+    ) {
       throw new BackupRestoreError(
         "CONFIRMATION_INVALID",
         PUBLIC_MESSAGE.CONFIRMATION_INVALID,
-        "empty password"
+        "empty or oversized password"
       );
     }
 
@@ -277,7 +323,15 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
     // "wrong phrase" (fast, no scrypt) from "wrong password" (slow,
     // scrypt-bound) — protecting the (already RBAC-gated) endpoint
     // from a phrase-enumeration oracle.
-    const expectedPhrase = `RESTORE ${opts.backupId.slice(0, 8)}`;
+    const reauthKey = restoreReauthRateKey(actorRow.id);
+    if (isBlocked(reauthKey, RESTORE_REAUTH_FAILS_PER_ACTOR)) {
+      throw new BackupRestoreError(
+        "RATE_LIMITED",
+        PUBLIC_MESSAGE.RATE_LIMITED,
+        "restore re-auth throttled"
+      );
+    }
+    const expectedPhrase = restoreConfirmationPhrase(opts.backupId);
     const phraseOk = timingSafeStringEquals(opts.confirmationPhrase, expectedPhrase);
     // ALWAYS run verifyPassword so scrypt cost is paid either way — this
     // is what defeats the timing side-channel. Once both bits are
@@ -285,12 +339,14 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
     // so its short-circuit does not leak information.
     const passwordOk = verifyPassword(opts.adminPassword, actorRow.passwordHash);
     if (!(phraseOk && passwordOk)) {
+      record(reauthKey);
       throw new BackupRestoreError(
         "CONFIRMATION_INVALID",
         PUBLIC_MESSAGE.CONFIRMATION_INVALID,
         phraseOk ? "password mismatch" : "phrase mismatch"
       );
     }
+    reset(reauthKey);
 
     // ── 6. FORCE FLAG GATE ──────────────────────────────────────────
     if (opts.force === true && actorRow.role !== "SUPER_ADMIN") {
@@ -522,14 +578,29 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
       }
     });
 
+    let replication: ReplicationCarryOver = { preserved: 0, dropped: 0, attestationsCleared: 0, droppedBackupIds: [], inFlightClaimsRevoked: 0, rekeyed: [] };
     try {
       await client.$transaction(
         async (tx) => {
-          await applyRestoreDestructively(tx, grouped, {
+          replication = await applyRestoreDestructively(tx, grouped, {
             preservedSource,
             preservedSafety,
             preservedRestoreOp
           });
+          // ── 14. POST-RESTORE VERIFICATION (inside the tx) ──────────
+          // Counted in the same RepeatableRead snapshot that applied the
+          // rows, so writers that resume the instant this tx commits (a
+          // replication worker blocked on the BackupReplication lock, any
+          // audit append) cannot skew the result. A mismatch rolls the
+          // whole restore back instead of leaving an uncertain state.
+          const postVerify = await postRestoreVerify(tx, grouped);
+          if (!postVerify.ok) {
+            throw new BackupRestoreError(
+              "POST_RESTORE_VERIFY_FAILED",
+              PUBLIC_MESSAGE.POST_RESTORE_VERIFY_FAILED,
+              postVerify.reason
+            );
+          }
         },
         {
           isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
@@ -538,45 +609,28 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
         }
       );
     } catch (err) {
+      // Post-restore verification failed inside the tx: the transaction
+      // rolled back, so the database is exactly as before the apply.
+      const verifyFailed =
+        err instanceof BackupRestoreError &&
+        err.code === "POST_RESTORE_VERIFY_FAILED";
       await client.restoreOperation
         .update({
           where: { id: op.id },
           data: {
             status: "FAILED",
             completedAt: new Date(),
-            errorMessage: "APPLY_FAILED"
+            errorMessage: verifyFailed
+              ? `POST_RESTORE_VERIFY_FAILED:${err.internal ?? ""}`
+              : "APPLY_FAILED"
           }
         })
         .catch(() => undefined);
+      if (verifyFailed) throw err;
       throw new BackupRestoreError(
         "APPLY_FAILED",
         PUBLIC_MESSAGE.APPLY_FAILED,
         errorName(err)
-      );
-    }
-
-    // ── 14. POST-RESTORE VERIFICATION ───────────────────────────────
-    const postVerify = await postRestoreVerify(client, grouped);
-    if (!postVerify.ok) {
-      await client.restoreOperation
-        .update({
-          where: { id: op.id },
-          data: {
-            status: "FAILED",
-            completedAt: new Date(),
-            errorMessage: `POST_RESTORE_VERIFY_FAILED:${postVerify.reason}`
-          }
-        })
-        .catch(() => undefined);
-      // NOTE: we do NOT auto-rollback to the safety backup. The
-      // operator will trigger a follow-up restore explicitly (see the
-      // review doc). Auto-rollback risks compounding damage if the
-      // safety backup itself has drifted or the DB is in a partially
-      // inconsistent state.
-      throw new BackupRestoreError(
-        "POST_RESTORE_VERIFY_FAILED",
-        PUBLIC_MESSAGE.POST_RESTORE_VERIFY_FAILED,
-        postVerify.reason
       );
     }
 
@@ -605,7 +659,13 @@ export async function runRestore(opts: RunRestoreOptions): Promise<RestoreResult
         sourceBackupId: opts.backupId,
         safetyBackupId: safetyDump.backupId,
         totalRows: grouped.totalRows,
-        forced: opts.force === true
+        forced: opts.force === true,
+        replicationRowsPreserved: replication.preserved,
+        replicationRowsDropped: replication.dropped,
+        replicationAttestationsCleared: replication.attestationsCleared,
+        replicationDroppedBackupIds: replication.droppedBackupIds,
+        replicationInFlightClaimsRevoked: replication.inFlightClaimsRevoked,
+        replicationRekeyed: replication.rekeyed
       }
     });
 
@@ -647,14 +707,79 @@ interface Preserved {
   >;
 }
 
+/** Replication bookkeeping carried across the destructive apply. */
+export interface ReplicationCarryOver {
+  /** Rows re-inserted because their Backup exists after the restore. */
+  preserved: number;
+  /** Rows not re-inserted: their Backup is absent after the restore. */
+  dropped: number;
+  /** Preserved rows whose SHA-256 attestation no longer matched. */
+  attestationsCleared: number;
+  /**
+   * Backup ids of the dropped rows (not secret), capped at
+   * DROPPED_IDS_AUDIT_CAP, so the audit trail names the Drive copies that
+   * no longer have a local pointer (still discoverable by appProperties).
+   */
+  droppedBackupIds: string[];
+  /**
+   * Preserved rows that were UPLOADING / VERIFYING: their owner's token
+   * is revoked by the re-key (R-2); the watchdog reclaims the row once
+   * the heartbeat is stale (lib/backup/replication/worker.ts).
+   */
+  inFlightClaimsRevoked: number;
+  /**
+   * Old → new replication id per preserved row (ids are not secret),
+   * capped at DROPPED_IDS_AUDIT_CAP, so audit rows keyed by a pre-restore
+   * replication id stay traceable.
+   */
+  rekeyed: Array<{ backupId: string; from: string; to: string }>;
+}
+
+const DROPPED_IDS_AUDIT_CAP = 50;
+
+// REPLICATION_LOCK_TIMEOUT = 30s (literal in the SET LOCAL statement in
+// applyRestoreDestructively): bound on how long the restore waits, before
+// taking its snapshot, for in-flight replication writes (a worker claim
+// tx is capped at 15 s). Exceeding it fails the restore closed
+// (APPLY_FAILED, full rollback). Scoped to the LOCK statement only.
+
 /**
  * Run the destructive apply inside an interactive transaction:
+ *   0. Set aside every BackupReplication row (see below).
  *   1. DELETE all rows in DROP_ORDER
  *   2. INSERT rows per model in MODEL_ORDER (batched createMany)
  *      • Two-pass for BadgeCredential (self-relation): pass 1 inserts
  *        with rotatedFromId=null, pass 2 restores it via bulk UPDATE.
  *   3. Upsert the preserved audit-chain rows so the operation is
  *      visible after the wipe.
+ *   4. Re-insert the set-aside BackupReplication rows whose Backup
+ *      exists after the restore.
+ *
+ * BackupReplication is deliberately EXCLUDED from backup content
+ * (model-order.ts) and references Backup with ON DELETE RESTRICT, so
+ * the Backup wipe in step 1 would otherwise fail. Its rows describe the
+ * REMOTE copies, which a local restore does not change, so they are
+ * preserved (Plan §O.1/§O.3: local lifecycle events leave them
+ * unchanged) rather than rebuilt. A row whose Backup does not exist
+ * after the restore cannot exist (FK) and is not re-inserted; its Drive
+ * files are untouched and remain discoverable by appProperties. The FK
+ * itself stays RESTRICT. DB-only — no Drive I/O in this transaction.
+ *
+ * Concurrency boundary with replication (R-2). Replication writers own a
+ * row by its id while they do Drive I/O outside any transaction, and
+ * every one of their writes is a compare-and-set on that id
+ * (lib/backup/replication/fence.ts). This apply therefore:
+ *   a. takes `LOCK TABLE "BackupReplication" IN EXCLUSIVE MODE` as the
+ *      FIRST statement — before the RepeatableRead snapshot exists — so
+ *      it waits for in-flight replication writes to commit and then sees
+ *      them, and every later replication write waits for this commit;
+ *   b. re-inserts the surviving rows under NEW ids, so a write prepared
+ *      against the pre-restore row matches nothing and is rejected
+ *      (StaleReplicationRowError) instead of landing on the new row;
+ *   c. keeps every other field verbatim (status, attemptCount,
+ *      lastAttemptAt): an UPLOADING / VERIFYING row whose owner is now
+ *      fenced off is reclaimed by the worker watchdog once its heartbeat
+ *      is stale — the same path as an owner crash; nothing is stranded.
  *
  * On any exception, the interactive transaction rolls back — the DB
  * is left EXACTLY as it was before this function was invoked. The
@@ -664,14 +789,25 @@ async function applyRestoreDestructively(
   tx: Prisma.TransactionClient,
   grouped: DecodedGroups,
   preserved: Preserved
-): Promise<void> {
-  // ── Wipe ────────────────────────────────────────────────────────────
-  // BackupReplication is excluded from dumps (EXCLUDED_MODELS) but its FK to
-  // Backup is ON DELETE RESTRICT, so it must go first or the Backup wipe
-  // below aborts with a Postgres FK violation (APPLY_FAILED). The Drive
-  // worker's self-heal scan re-enqueues replication rows after a restore.
+): Promise<ReplicationCarryOver> {
+  // ── Concurrency boundary with replication writers (R-2, step a) ─────
+  // SET LOCAL and LOCK TABLE take no snapshot, so the RepeatableRead
+  // snapshot is established only by the findMany below, after the lock.
+  // Literal, no interpolation (set_config() would be a SELECT and take
+  // the snapshot too early). Keep in sync with REPLICATION_LOCK_TIMEOUT.
+  // The bound applies to this LOCK only; every later lock wait in the
+  // apply keeps the session default, as before R-2.
+  await tx.$executeRaw`SET LOCAL lock_timeout = '30s'`;
+  await tx.$executeRaw`LOCK TABLE "BackupReplication" IN EXCLUSIVE MODE`;
+  await tx.$executeRaw`SET LOCAL lock_timeout TO DEFAULT`;
+
+  // ── Set aside replication bookkeeping (read inside the tx) ──────────
+  const replicationRows = await tx.backupReplication.findMany();
   await tx.backupReplication.deleteMany({});
 
+  // ── Wipe ────────────────────────────────────────────────────────────
+  // (BackupReplication was emptied just above, after its rows were set
+  // aside, so the RESTRICT FK cannot block the Backup wipe below.)
   // DELETE FROM per model in DROP_ORDER (reverse of MODEL_ORDER). Explicit
   // and safe — TRUNCATE CASCADE would silently touch tables outside our
   // list. We rely on Prisma's model → underlying table mapping via the
@@ -748,6 +884,68 @@ async function applyRestoreDestructively(
     create: preservedRestoreOpToCreate(preserved.preservedRestoreOp),
     update: preservedRestoreOpToUpdate(preserved.preservedRestoreOp)
   });
+
+  // ── Re-insert replication rows whose Backup survived ───────────────
+  // A SHA-256 attestation is only kept while it still equals the
+  // restored row's contentSha256, so the restored DB can never claim a
+  // FULL_SHA256 verification of content it no longer describes.
+  if (replicationRows.length === 0) {
+    return { preserved: 0, dropped: 0, attestationsCleared: 0, droppedBackupIds: [], inFlightClaimsRevoked: 0, rekeyed: [] };
+  }
+  const surviving = await tx.backup.findMany({
+    where: { id: { in: replicationRows.map((r) => r.backupId) } },
+    select: { id: true, contentSha256: true }
+  });
+  const contentById = new Map(surviving.map((b) => [b.id, b.contentSha256]));
+  let attestationsCleared = 0;
+  let inFlightClaimsRevoked = 0;
+  const keep = replicationRows
+    .filter((r) => contentById.has(r.backupId))
+    .map(({ id: _oldId, updatedAt: _oldUpdatedAt, ...r }) => {
+      // Step b: the row is re-inserted under a NEW id (Prisma cuid
+      // default); updatedAt becomes the restore time.
+      if (r.status === "UPLOADING" || r.status === "VERIFYING") {
+        inFlightClaimsRevoked++;
+      }
+      if (
+        r.attestedContentSha256 !== null &&
+        r.attestedContentSha256 !== contentById.get(r.backupId)
+      ) {
+        attestationsCleared++;
+        return {
+          ...r,
+          attestedContentSha256: null,
+          lastVerifyLevel: "NONE" as const,
+          lastVerifiedAt: null
+        };
+      }
+      return r;
+    });
+  let rekeyed: ReplicationCarryOver["rekeyed"] = [];
+  if (keep.length > 0) {
+    await tx.backupReplication.createMany({ data: keep });
+    // Keyed by the row's unique (backupId, destination).
+    const key = (r: { backupId: string; destination: string }) => `${r.backupId}|${r.destination}`;
+    const newIds = new Map(
+      (await tx.backupReplication.findMany({ select: { id: true, backupId: true, destination: true } }))
+        .map((x) => [key(x), x.id])
+    );
+    rekeyed = replicationRows
+      .filter((r) => newIds.has(key(r)))
+      .map((r) => ({ backupId: r.backupId, from: r.id, to: newIds.get(key(r))! }))
+      .slice(0, DROPPED_IDS_AUDIT_CAP);
+  }
+  return {
+    preserved: keep.length,
+    dropped: replicationRows.length - keep.length,
+    attestationsCleared,
+    inFlightClaimsRevoked,
+    rekeyed,
+    droppedBackupIds: replicationRows
+      .filter((r) => !contentById.has(r.backupId))
+      .map((r) => r.backupId)
+      .slice(0, DROPPED_IDS_AUDIT_CAP)
+  };
 }
 
 function preservedBackupToCreate(
@@ -1223,7 +1421,7 @@ class RestoreParser extends Writable {
 // ─── Post-restore verification ──────────────────────────────────────────────
 
 async function postRestoreVerify(
-  client: PrismaClient,
+  client: Prisma.TransactionClient,
   grouped: DecodedGroups
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   // Compare per-model row count to the source manifest.

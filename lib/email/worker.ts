@@ -3,6 +3,7 @@ import "server-only";
 import { EmailStatus, type EmailMessage } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { sendOutboxRow } from "./service";
+import { safeErr } from "@/lib/log-safe";
 
 // ─── Cursor-based email worker ───────────────────────────────────────────
 //
@@ -76,7 +77,7 @@ function startTick(): Promise<TickResult> {
       // that arrived mid-flight.
       startTick().catch((err) => {
         // eslint-disable-next-line no-console
-        console.warn("[email.worker] follow-up tick failed", err);
+        console.warn("[email.worker] follow-up tick failed", safeErr(err));
       });
     }
   });
@@ -142,7 +143,7 @@ async function runOnce(): Promise<TickResult> {
       // does throw (e.g. DB blip), release the claim so a later tick can
       // retry, rather than leaving the row locked for the grace window.
       // eslint-disable-next-line no-console
-      console.error("[email.worker] unexpected error while processing row", row.id, err);
+      console.error("[email.worker] unexpected error while processing row", row.id, safeErr(err));
       await prisma.emailMessage
         .updateMany({
           where: { id: row.id, status: EmailStatus.QUEUED },
@@ -233,7 +234,7 @@ export function kickWorkerAsync(): void {
   // Do not await. The caller's response returns immediately.
   processQueue().catch((err) => {
     // eslint-disable-next-line no-console
-    console.warn("[email.worker] background tick failed", err);
+    console.warn("[email.worker] background tick failed", safeErr(err));
   });
 }
 

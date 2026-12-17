@@ -306,11 +306,34 @@ describe("runBackupDump — end-to-end against real DB", async () => {
   });
 
   test("BACKUP_ENCRYPTION_KEY missing → dump fails with clear error, no file promoted", async () => {
+    const { BackupCryptoConfigError } = await import("../lib/backup/crypto");
     const savedKey = process.env.BACKUP_ENCRYPTION_KEY;
-    delete process.env.BACKUP_ENCRYPTION_KEY;
+    // Construct the client BEFORE removing the key: Prisma's runtime loads
+    // the project `.env` into `process.env` on construction for any var
+    // that is unset, which would silently restore the key and turn this
+    // negative test into a (successful) positive dump.
     const prisma = new PrismaClient();
+    const storageDir = process.env.BACKUP_STORAGE_DIR!;
+    const listDir = (sub: string) =>
+      fs.readdir(path.join(storageDir, sub)).catch(() => [] as string[]);
+    const calledAt = new Date();
+    const publishedBefore = await listDir("published");
     try {
-      await assert.rejects(runBackupDump({ kind: "MANUAL", client: prisma }));
+      delete process.env.BACKUP_ENCRYPTION_KEY;
+      // Precondition guard — if anything re-populated the key, this test
+      // would not be exercising the missing-key path at all.
+      assert.equal(process.env.BACKUP_ENCRYPTION_KEY, undefined, "key must be absent");
+      await assert.rejects(
+        runBackupDump({ kind: "MANUAL", client: prisma }),
+        (err: unknown) =>
+          err instanceof BackupCryptoConfigError &&
+          /BACKUP_ENCRYPTION_KEY is not set/.test(err.message)
+      );
+      assert.equal(process.env.BACKUP_ENCRYPTION_KEY, undefined, "key stayed absent during the call");
+      // No artefact promoted, nothing left in staging, no Backup row created.
+      assert.deepEqual((await listDir("published")).sort(), [...publishedBefore].sort());
+      assert.deepEqual(await listDir("staging"), []);
+      assert.equal(await prisma.backup.count({ where: { startedAt: { gte: calledAt } } }), 0);
     } finally {
       process.env.BACKUP_ENCRYPTION_KEY = savedKey;
       await prisma.$disconnect();

@@ -91,8 +91,8 @@ export function ContactHero() {
 
             <Reveal delay={480}>
               <div className="mt-12 flex flex-wrap items-center gap-x-8 gap-y-3 text-[11px] uppercase tracking-[0.22em] text-white/50">
-                <span>15 · 17 Nov 2027</span>
-                <span>CIC Alger</span>
+                <span>3 · 5 Jan 2027</span>
+                <span>SAFEX Alger</span>
                 <span>12 611+ Attendus</span>
               </div>
             </Reveal>

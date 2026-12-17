@@ -31,7 +31,9 @@
     "test:main-entrance": "node --conditions=react-server --import tsx --test scripts/main-entrance.test.ts",
     "test:room": "node --conditions=react-server --import tsx --test scripts/room.test.ts",
     "test:admin-login": "node --conditions=react-server --import tsx --test scripts/admin-login.test.ts",
+    "test:admin-password-reset": "node --conditions=react-server --import tsx --test scripts/admin-password-reset.test.ts",
     "test:admin-session": "node --conditions=react-server --import tsx --test scripts/admin-session.test.ts",
+    "test:admin-session-revoke-others": "node --conditions=react-server --import tsx --test scripts/admin-session-revoke-others.test.ts",
     "test:admin-scan": "node --conditions=react-server --import tsx --test scripts/admin-scan.test.ts",
     "test:admin-spaces": "node --conditions=react-server --import tsx --test scripts/admin-spaces.test.ts",
     "test:badge-ui": "node --conditions=react-server --import tsx --test scripts/badge-ui.test.ts",
@@ -51,6 +53,10 @@
     "test:backup-verify": "node --conditions=react-server --import tsx --test scripts/backup-verify.test.ts",
     "test:backup-rbac": "node --conditions=react-server --import tsx --test scripts/backup-rbac.test.ts",
     "test:backup-restore": "node --conditions=react-server --import tsx --test scripts/backup-restore.test.ts",
+    "test:backup-restore-replication-rows": "node --conditions=react-server --import tsx --test scripts/backup-restore-replication-rows.test.ts",
+    "test:backup-replication-guard": "node --conditions=react-server --import tsx --test scripts/backup-replication-guard.test.ts",
+    "test:backup-replication-ownership": "node --conditions=react-server --import tsx --test scripts/backup-replication-ownership.test.ts",
+    "test:backup-replication-restore-race": "node --conditions=react-server --import tsx --test scripts/backup-replication-restore-race.test.ts",
     "test:backup-scheduler": "node --conditions=react-server --import tsx --test scripts/backup-scheduler.test.ts",
     "test:backup-e2e": "node --conditions=react-server --import tsx --test scripts/backup-e2e.test.ts",
     "test:backup-drive-schema": "node --conditions=react-server --import tsx --test scripts/backup-drive-schema.test.ts",
@@ -64,6 +70,8 @@
     "test:backup-drive-worker": "node --conditions=react-server --import tsx --test scripts/backup-drive-worker.test.ts",
     "test:backup-drive-verify-remote": "node --conditions=react-server --import tsx --test scripts/backup-drive-verify-remote.test.ts",
     "test:backup-drive-restore-remote": "node --conditions=react-server --import tsx --test scripts/backup-drive-restore-remote.test.ts",
+    "test:backup-drive-remote-restore-integration": "node --conditions=react-server --import tsx --test scripts/backup-drive-remote-restore-integration.test.ts",
+    "test:backup-drive-remote-discovery": "node --conditions=react-server --import tsx --test scripts/backup-drive-remote-discovery.test.ts",
     "test:backup-drive-retention-independence": "node --conditions=react-server --import tsx --test scripts/backup-drive-retention-independence.test.ts",
     "test:backup-drive-local-independence": "node --conditions=react-server --import tsx --test scripts/backup-drive-local-independence.test.ts",
     "test:backup-drive-replication-service": "node --conditions=react-server --import tsx --test scripts/backup-drive-replication-service.test.ts",
@@ -93,11 +101,12 @@
     "@prisma/client": "^5.22.0",
     "@types/sanitize-html": "^2.16.1",
     "clsx": "^2.1.1",
+    "google-auth-library": "11.1.0",
     "googleapis": "182.0.0",
     "html-to-image": "^1.11.13",
     "html5-qrcode": "^2.3.8",
     "jspdf": "^4.2.1",
-    "next": "15.0.3",
+    "next": "15.5.27",
     "nodemailer": "^10.0.10",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
@@ -114,7 +123,7 @@
     "@types/react-dom": "^18.3.1",
     "autoprefixer": "^10.4.20",
     "eslint": "^9.15.0",
-    "eslint-config-next": "15.0.3",
+    "eslint-config-next": "15.5.27",
     "postcss": "^8.4.49",
     "prisma": "^5.22.0",
     "server-only": "^0.0.1",
@@ -125,5 +134,10 @@
   "prisma": {
     "schema": "prisma/schema.prisma",
     "seed": "tsx prisma/seed.ts"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "$postcss"
+    }
   }
 }

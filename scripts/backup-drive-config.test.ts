@@ -32,7 +32,14 @@ import {
 type PrismaModule = typeof import("@prisma/client");
 async function makePrisma(): Promise<InstanceType<PrismaModule["PrismaClient"]>> {
   const { PrismaClient }: PrismaModule = await import("@prisma/client");
-  return new PrismaClient();
+  // `new PrismaClient()` loads the project .env into process.env for every
+  // UNSET variable. If that .env carries GOOGLE_DRIVE_* settings, a test that
+  // just cleared them would silently get them back (e.g. flag=ENABLED).
+  // Undo exactly what the constructor injected for the Drive keys.
+  const absent = ENV_KEYS.filter((k) => !(k in process.env));
+  const client = new PrismaClient();
+  for (const k of absent) delete process.env[k];
+  return client;
 }
 
 // ─── Env fixture ───────────────────────────────────────────────────────────

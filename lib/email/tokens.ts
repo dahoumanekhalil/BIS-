@@ -49,8 +49,8 @@ export type EmailBrandInfo = {
 export const EMAIL_BRAND: EmailBrandInfo = {
   eventName: "Algeria Brand Impact Summit",
   editionLabel: "BIS 2027",
-  eventDate: "15 – 17 novembre 2027",
-  eventVenue: "CIC Alger",
+  eventDate: "3 – 5 janvier 2027",
+  eventVenue: "Palais des Expositions SAFEX, Alger",
   eventCity: "Alger, Algérie",
   legalName: "Algeria Brand Impact Summit",
   // Only URLs that actually exist on the marketing site are used.

@@ -513,7 +513,11 @@ describe("§M — downloadAndVerifyDriveBackup refuses to touch an existing loca
         accessToken: ACCESS_TOKEN,
         now: () => NOW,
         httpTimeoutMs: HTTP_TIMEOUT_MS,
-        storageDirOverride: scratchStorageDir
+        storageDirOverride: scratchStorageDir,
+        remoteFileIds: {
+          remoteBinFileId: "remote-bin-id-li",
+          remoteManifestFileId: "remote-mf-id-li"
+        }
       });
       assert.equal(result.outcome, "REFUSED_LOCAL_ALREADY_PRESENT");
 
@@ -568,7 +572,11 @@ describe("§M — RestoreOperation table is never touched by replication code", 
         accessToken: ACCESS_TOKEN,
         now: () => NOW,
         httpTimeoutMs: HTTP_TIMEOUT_MS,
-        storageDirOverride: scratchStorageDir
+        storageDirOverride: scratchStorageDir,
+        remoteFileIds: {
+          remoteBinFileId: "remote-bin-id-li",
+          remoteManifestFileId: "remote-mf-id-li"
+        }
       });
 
       const restoreCountAfter = await prisma.restoreOperation.count();

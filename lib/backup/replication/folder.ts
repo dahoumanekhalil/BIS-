@@ -85,18 +85,25 @@ export type DriveFileMeta = {
 
 export type DriveFolderApi = {
   files: {
-    get(params: {
-      fileId: string;
-      fields: string;
-      supportsAllDrives?: boolean;
-    }): Promise<{ data: DriveFileMeta }>;
-    list(params: {
-      q: string;
-      fields: string;
-      pageSize: number;
-      spaces?: string;
-      supportsAllDrives?: boolean;
-    }): Promise<{ data: { files?: DriveFileMeta[] | null } }>;
+    // `options.timeout` — per-request deadline (./drive-timeout.ts).
+    get(
+      params: {
+        fileId: string;
+        fields: string;
+        supportsAllDrives?: boolean;
+      },
+      options?: { timeout?: number }
+    ): Promise<{ data: DriveFileMeta }>;
+    list(
+      params: {
+        q: string;
+        fields: string;
+        pageSize: number;
+        spaces?: string;
+        supportsAllDrives?: boolean;
+      },
+      options?: { timeout?: number }
+    ): Promise<{ data: { files?: DriveFileMeta[] | null } }>;
   };
 };
 

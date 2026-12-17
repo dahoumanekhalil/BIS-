@@ -39,7 +39,7 @@ export const metadata: Metadata = {
     "BIS Algeria",
     "Sommet Alger",
     "GET+ Summit",
-    "CIC Alger",
+    "SAFEX Alger",
     "African impact summit",
     "Identity Growth Legacy",
     "Marque Algérie"
@@ -85,7 +85,7 @@ export default async function RootLayout({
     "@type": "Event",
     name: eventInfo.name,
     startDate: eventInfo.dateISO,
-    endDate: eventInfo.dateISO,
+    endDate: eventInfo.endDateISO,
     eventAttendanceMode: "https://schema.org/OfflineEventAttendanceMode",
     eventStatus: "https://schema.org/EventScheduled",
     location: {
@@ -112,7 +112,11 @@ export default async function RootLayout({
         <OfflineRuntime accountKey={account ? offlineAccountKey(account.id) : null} />
         <script
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+          // Escape `<` so no value can ever close the <script> element
+          // (JSON.stringify alone does not escape "</script>").
+          dangerouslySetInnerHTML={{
+            __html: JSON.stringify(jsonLd).replace(/</g, "\\u003c")
+          }}
         />
       </body>
     </html>

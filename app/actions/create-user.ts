@@ -4,7 +4,7 @@ import { revalidatePath } from "next/cache";
 import { AdminRole, AdminStatus } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { requirePermission } from "@/lib/admin/auth";
-import { hashPassword } from "@/lib/admin/password";
+import { hashPassword, MAX_ADMIN_PASSWORD_LEN } from "@/lib/admin/password";
 import { audit } from "@/lib/admin/audit";
 
 export type CreateUserResult =
@@ -25,6 +25,9 @@ export async function createUser(formData: FormData): Promise<CreateUserResult> 
 
   if (password.length < 6) {
     return { status: "error", message: "Le mot de passe doit contenir au moins 6 caractères." };
+  }
+  if (password.length > MAX_ADMIN_PASSWORD_LEN) {
+    return { status: "error", message: "Mot de passe trop long." };
   }
 
   const validRoles = Object.values(AdminRole);

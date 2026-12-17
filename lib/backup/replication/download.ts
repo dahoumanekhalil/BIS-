@@ -10,18 +10,16 @@ import "server-only";
 //   * The `Authorization: Bearer <token>` header is used per-call only.
 //     It never appears in an error message, an audit row, a log line,
 //     or the returned metadata.
-//   * Size ceiling enforcement (G6 MEDIUM-1 hardening):
-//       - If the response advertises `Content-Length` and it exceeds
-//         `maxBytes`, refuse BEFORE reading the body — this is the
-//         fast-path bound against a compromised Drive object.
-//       - After the body is materialized by the underlying HTTP
-//         client, re-check `bytesWritten > maxBytes` and refuse
-//         (defence in depth against a missing / lying Content-Length).
-//     `HttpClient` currently uses `fetch(...).arrayBuffer()`, which
-//     buffers the body. The Content-Length pre-check therefore is the
-//     load-bearing memory bound: an oversized response never reaches
-//     the buffer step. A future migration to true stream-and-abort is
-//     tracked separately.
+//   * Size ceiling enforcement + memory bound:
+//       - The request carries an `HttpRequest.sink`, so the production
+//         client streams the 200 body to disk one chunk at a time —
+//         memory use does not grow with the remote object's size.
+//       - If the response advertises `Content-Length` above `maxBytes`,
+//         the client refuses BEFORE reading the body; otherwise it
+//         aborts as soon as the running byte count exceeds `maxBytes`
+//         (defence against a missing / lying Content-Length).
+//       - Either way the partial file is deleted and
+//         REMOTE_SIZE_MISMATCH is thrown.
 //   * `destPath` MUST resolve inside `stagingRoot`. A caller that
 //     passes an attacker-influenced filename is refused by
 //     `assertSafeStagingName` before `path.resolve`; the resulting
@@ -188,97 +186,123 @@ export async function downloadDriveFile(
   await mkdir(stagingRoot, { recursive: true });
 
   const url = `${DRIVE_MEDIA_URL_BASE}/${input.fileId}?alt=media&supportsAllDrives=false`;
-  const req: HttpRequest = {
-    url,
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${input.accessToken}`
-    },
-    timeoutMs: input.timeoutMs
-  };
 
-  let resp: HttpResponse;
+  // The destination is opened BEFORE the request so a 200 body can be
+  // streamed straight to disk (one chunk in memory at a time). Any
+  // failure path below closes the handle and deletes the partial file
+  // in `finally` — a caller can never consume a truncated download.
+  const fh = await fsOpen(destPath, "w");
+  const hash = input.computeSha256 ? createHash("sha256") : null;
+  let completed = false;
   try {
-    resp = await input.http(req);
-  } catch (err) {
-    // Network / abort / TLS — classify and rethrow with a sanitized
-    // message. The URL itself does not carry a secret (Drive resource
-    // ids are not tokens), but we still keep the classifier's message
-    // as the ground truth.
-    const c = classifyGoogleError(err);
-    throw new GoogleDriveOperationError(
-      c.code,
-      c.sanitizedMessage,
-      c.httpStatus,
-      c.retryable
-    );
-  }
+    const req: HttpRequest = {
+      url,
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`
+      },
+      timeoutMs: input.timeoutMs,
+      sink: {
+        maxBytes: input.maxBytes,
+        write: async (chunk) => {
+          hash?.update(chunk);
+          await fh.write(chunk);
+        }
+      }
+    };
 
-  if (resp.status !== 200) {
-    // Even though we already have the body buffered, we do NOT read it
-    // into the error message. Google's error bodies routinely echo
-    // request fragments and can carry PII.
-    const synthetic = { status: resp.status, response: { status: resp.status, data: {} } };
-    const c = classifyGoogleError(synthetic);
-    throw new GoogleDriveOperationError(
-      c.code,
-      c.sanitizedMessage,
-      c.httpStatus,
-      c.retryable
-    );
-  }
-
-  // Fast-path memory bound (G6 MEDIUM-1): if the response advertises
-  // its size via `Content-Length` and it exceeds the ceiling, refuse
-  // BEFORE the buffered body is trusted. Drive always sets a valid
-  // Content-Length for a 200 media response, so this is the load-
-  // bearing check against a compromised remote object.
-  const contentLengthRaw = resp.headers["content-length"];
-  if (typeof contentLengthRaw === "string" && /^\d+$/.test(contentLengthRaw)) {
-    const advertised = BigInt(contentLengthRaw);
-    if (advertised > input.maxBytes) {
+    let resp: HttpResponse;
+    try {
+      resp = await input.http(req);
+    } catch (err) {
+      // Network / abort / TLS — classify and rethrow with a sanitized
+      // message. The URL itself does not carry a secret (Drive resource
+      // ids are not tokens), but we still keep the classifier's message
+      // as the ground truth.
+      const c = classifyGoogleError(err);
       throw new GoogleDriveOperationError(
-        "REMOTE_SIZE_MISMATCH",
-        `REMOTE_SIZE_MISMATCH: advertised size ${advertised.toString()} exceeds ceiling ${input.maxBytes.toString()}`
+        c.code,
+        c.sanitizedMessage,
+        c.httpStatus,
+        c.retryable
       );
     }
-  }
 
-  // Defence in depth: even if `Content-Length` was absent or lied, the
-  // actual bytes we hold must respect the ceiling. This guards against
-  // a proxy that stripped the header or a malicious response that
-  // under-reported.
-  const totalBytes = BigInt(resp.body.byteLength);
-  if (totalBytes > input.maxBytes) {
-    throw new GoogleDriveOperationError(
-      "REMOTE_SIZE_MISMATCH",
-      `REMOTE_SIZE_MISMATCH: downloaded size ${totalBytes.toString()} exceeds ceiling ${input.maxBytes.toString()}`
-    );
-  }
-
-  const fh = await fsOpen(destPath, "w");
-  let sha256Hex: string | null = null;
-  try {
-    if (input.computeSha256) {
-      const hash = createHash("sha256");
-      hash.update(resp.body);
-      sha256Hex = hash.digest("hex");
+    if (resp.status !== 200) {
+      // The body is never read into the error message. Google's error
+      // bodies routinely echo request fragments and can carry PII.
+      const synthetic = { status: resp.status, response: { status: resp.status, data: {} } };
+      const c = classifyGoogleError(synthetic);
+      throw new GoogleDriveOperationError(
+        c.code,
+        c.sanitizedMessage,
+        c.httpStatus,
+        c.retryable
+      );
     }
-    await fh.write(resp.body, 0, resp.body.byteLength, 0);
-    await fh.sync();
-  } catch (err) {
-    // Best-effort cleanup — never leave a partial file behind.
-    await unlink(destPath).catch(() => undefined);
-    throw err;
-  } finally {
-    await fh.close();
-  }
 
-  return {
-    absolutePath: destPath,
-    bytesWritten: totalBytes,
-    sha256Hex
-  };
+    let totalBytes: bigint;
+    if (resp.streamedBytes !== undefined) {
+      // Streaming path (production `defaultHttpClient`): the client has
+      // already enforced the ceiling against the advertised
+      // `Content-Length` (before reading) and the running byte count.
+      if (resp.sizeLimitExceeded === true) {
+        throw new GoogleDriveOperationError(
+          "REMOTE_SIZE_MISMATCH",
+          `REMOTE_SIZE_MISMATCH: remote object exceeds ceiling ${input.maxBytes.toString()}`
+        );
+      }
+      totalBytes = resp.streamedBytes;
+    } else {
+      // Buffered path (an injected client that ignores `sink`, e.g. a
+      // test fake). Same two-stage ceiling: advertised length first,
+      // then the bytes actually held.
+      const contentLengthRaw = resp.headers["content-length"];
+      if (typeof contentLengthRaw === "string" && /^\d+$/.test(contentLengthRaw)) {
+        const advertised = BigInt(contentLengthRaw);
+        if (advertised > input.maxBytes) {
+          throw new GoogleDriveOperationError(
+            "REMOTE_SIZE_MISMATCH",
+            `REMOTE_SIZE_MISMATCH: advertised size ${advertised.toString()} exceeds ceiling ${input.maxBytes.toString()}`
+          );
+        }
+      }
+      totalBytes = BigInt(resp.body.byteLength);
+      if (totalBytes > input.maxBytes) {
+        throw new GoogleDriveOperationError(
+          "REMOTE_SIZE_MISMATCH",
+          `REMOTE_SIZE_MISMATCH: downloaded size ${totalBytes.toString()} exceeds ceiling ${input.maxBytes.toString()}`
+        );
+      }
+      hash?.update(resp.body);
+      await fh.write(resp.body, 0, resp.body.byteLength, 0);
+    }
+
+    await fh.sync();
+    completed = true;
+    return {
+      absolutePath: destPath,
+      bytesWritten: totalBytes,
+      sha256Hex: hash ? hash.digest("hex") : null
+    };
+  } finally {
+    // Close before unlink (Windows cannot delete an open file). A close
+    // failure must neither skip the cleanup nor mask the original error;
+    // on the success path it is rethrown so a bad flush is never ignored.
+    let closeErr: unknown = null;
+    try {
+      await fh.close();
+    } catch (err) {
+      closeErr = err;
+    }
+    if (!completed) {
+      // Best-effort cleanup — never leave a partial file behind.
+      await unlink(destPath).catch(() => undefined);
+    } else if (closeErr !== null) {
+      await unlink(destPath).catch(() => undefined);
+      throw closeErr;
+    }
+  }
 }
 
 /** Delete a downloaded staging artifact; swallows ENOENT. */

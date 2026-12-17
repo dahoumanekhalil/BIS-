@@ -14,8 +14,11 @@
 //     row.
 //   * downloadAndVerifyDriveBackup refuses when a local Backup row for
 //     this id already exists (REFUSED_LOCAL_ALREADY_PRESENT).
-//   * downloadAndVerifyDriveBackup refuses when no COMPLETED
-//     BackupReplication row exists (REFUSED_NOT_REPLICATED).
+//   * downloadAndVerifyDriveBackup refuses a cryptographically valid
+//     backup built for a different schema (SCHEMA_INCOMPATIBLE) BEFORE
+//     promotion or any Backup row insert.
+//   * The remote file ids are always caller-supplied (located by
+//     remote-discovery.ts) — no BackupReplication row is consulted.
 //   * downloadAndVerifyDriveBackup teardown removes the per-op staging
 //     subdir on both success and failure.
 //   * downloadAndVerifyDriveBackup on tampered bin download → VERIFY_FAILED
@@ -36,7 +39,6 @@ import {
   downloadAndVerifyDriveBackup,
   type RemoteRestoreDeps
 } from "../lib/backup/replication/restore-remote";
-import { REPLICATION_DESTINATION } from "../lib/backup/replication/uploader";
 import type {
   HttpClient,
   HttpRequest,
@@ -138,29 +140,12 @@ function buildDeps(
     now: () => NOW,
     httpTimeoutMs: 30_000,
     storageDirOverride: scratchDir,
+    remoteFileIds: {
+      remoteBinFileId: "remote-bin-id-default",
+      remoteManifestFileId: "remote-mf-id-default"
+    },
     ...overrides
   };
-}
-
-async function seedCompletedReplication(
-  prisma: PrismaClient,
-  backupId: string,
-  overrides: {
-    remoteBinFileId?: string;
-    remoteManifestFileId?: string;
-  } = {}
-): Promise<string> {
-  const rep = await prisma.backupReplication.create({
-    data: {
-      backupId,
-      destination: REPLICATION_DESTINATION,
-      status: "COMPLETED",
-      remoteBinFileId: overrides.remoteBinFileId ?? "remote-bin-id-1",
-      remoteManifestFileId: overrides.remoteManifestFileId ?? "remote-mf-id-1",
-      remoteFolderId: "remote-folder-id"
-    }
-  });
-  return rep.id;
 }
 
 // ─── Suite setup + teardown ───────────────────────────────────────────────
@@ -354,7 +339,7 @@ describe("downloadAndVerifyDriveBackup — happy path", () => {
         buildDeps(
           {
             http,
-            overrideRemoteFileIds: {
+            remoteFileIds: {
               remoteBinFileId: "remote-bin-id-happy",
               remoteManifestFileId: "remote-mf-id-happy"
             }
@@ -406,30 +391,17 @@ describe("downloadAndVerifyDriveBackup — happy path", () => {
 // ─── downloadAndVerifyDriveBackup — refusals ─────────────────────────────
 
 describe("downloadAndVerifyDriveBackup — refusals", () => {
-  test("REFUSED_NOT_REPLICATED when no BackupReplication row exists", async () => {
-    const prisma = await makePrisma();
-    try {
-      const backupId = makeCuid();
-      const result = await downloadAndVerifyDriveBackup(
-        backupId,
-        buildDeps({}, prisma)
-      );
-      assert.equal(result.outcome, "REFUSED_NOT_REPLICATED");
-    } finally {
-      await prisma.$disconnect();
-    }
-  });
-
-  test("REFUSED_LOCAL_ALREADY_PRESENT when a Backup row for this id exists", async () => {
+  test("REFUSED_LOCAL_ALREADY_PRESENT when a Backup row for this id exists — zero Drive requests", async () => {
     const prisma = await makePrisma();
     try {
       const { backupId } = await produceRealBackup(prisma);
-      await seedCompletedReplication(prisma, backupId);
+      const { http, calls } = makeHttp([]);
       const result = await downloadAndVerifyDriveBackup(
         backupId,
-        buildDeps({}, prisma)
+        buildDeps({ http }, prisma)
       );
       assert.equal(result.outcome, "REFUSED_LOCAL_ALREADY_PRESENT");
+      assert.equal(calls.length, 0, "no download attempted");
       // Backup row is untouched.
       const bkp = await prisma.backup.findUnique({ where: { id: backupId } });
       assert.ok(bkp);
@@ -482,7 +454,7 @@ describe("downloadAndVerifyDriveBackup — verify failure", () => {
         buildDeps(
           {
             http,
-            overrideRemoteFileIds: {
+            remoteFileIds: {
               remoteBinFileId: "remote-bin-id-tampered",
               remoteManifestFileId: "remote-mf-id-tampered"
             }
@@ -508,6 +480,124 @@ describe("downloadAndVerifyDriveBackup — verify failure", () => {
   });
 });
 
+describe("downloadAndVerifyDriveBackup — schema incompatibility", () => {
+  test("validly signed backup for a different schema → SCHEMA_INCOMPATIBLE, nothing promoted or inserted", async () => {
+    const prisma = await makePrisma();
+    try {
+      // A REAL dump taken against a different schema text: every crypto
+      // and structural check passes, only the schema hash differs.
+      const { backupId, binBytes, manifestBytes } = await produceRealBackupWithForeignSchema(prisma);
+      await fs.unlink(path.join(scratchDir, "published", `${backupId}.bin`));
+      await fs.unlink(path.join(scratchDir, "published", `${backupId}.manifest.json`));
+      await prisma.backup.delete({ where: { id: backupId } });
+
+      const { http } = makeHttp([
+        () => response(200, { "content-length": String(binBytes.byteLength) }, binBytes),
+        () => response(200, { "content-length": String(manifestBytes.byteLength) }, manifestBytes)
+      ]);
+      const result = await downloadAndVerifyDriveBackup(
+        backupId,
+        buildDeps({ http }, prisma)
+      );
+      assert.equal(result.outcome, "SCHEMA_INCOMPATIBLE");
+      assert.equal(await prisma.backup.findUnique({ where: { id: backupId } }), null);
+      const published = await fs.readdir(path.join(scratchDir, "published"));
+      assert.ok(!published.some((n) => n.startsWith(backupId)), "nothing promoted");
+      const staging = await fs.readdir(path.join(scratchDir, "staging"));
+      assert.deepEqual(staging.filter((n) => n.startsWith("drive-restore-")), []);
+    } finally {
+      await prisma.$disconnect();
+    }
+  });
+});
+
+describe("downloadAndVerifyDriveBackup — promotion safety", () => {
+  async function freshRemotePair(prisma: PrismaClient) {
+    const { backupId, binBytes, manifestBytes } = await produceRealBackup(prisma);
+    await fs.unlink(path.join(scratchDir, "published", `${backupId}.bin`));
+    await fs.unlink(path.join(scratchDir, "published", `${backupId}.manifest.json`));
+    await prisma.backup.delete({ where: { id: backupId } });
+    const { http } = makeHttp([
+      () => response(200, { "content-length": String(binBytes.byteLength) }, binBytes),
+      () => response(200, { "content-length": String(manifestBytes.byteLength) }, manifestBytes)
+    ]);
+    return { backupId, http };
+  }
+
+  test("Backup insert fails after promotion → promoted files removed (no orphan blocks a retry), staging clean", async () => {
+    const prisma = await makePrisma();
+    try {
+      const { backupId, http } = await freshRemotePair(prisma);
+      // Same client, but the materialization insert fails (e.g. a racing
+      // request inserted the row first, or the DB dropped the write).
+      const failingInsert = new Proxy(prisma, {
+        get(target, prop, recv) {
+          if (prop === "backup") {
+            return new Proxy(target.backup, {
+              get(b, p, r) {
+                if (p === "create") return async () => { throw new Error("simulated insert failure"); };
+                return Reflect.get(b, p, r);
+              }
+            });
+          }
+          return Reflect.get(target, prop, recv);
+        }
+      }) as PrismaClient;
+      await assert.rejects(downloadAndVerifyDriveBackup(backupId, buildDeps({ http, prisma: failingInsert }, prisma)), /simulated insert failure/);
+      const published = await fs.readdir(path.join(scratchDir, "published"));
+      assert.ok(!published.some((n) => n.startsWith(backupId)), "no orphaned published files");
+      assert.equal(await prisma.backup.findUnique({ where: { id: backupId } }), null);
+      const staging = await fs.readdir(path.join(scratchDir, "staging"));
+      assert.deepEqual(staging.filter((n) => n.startsWith("drive-restore-")), []);
+    } finally {
+      await prisma.$disconnect();
+    }
+  });
+
+  test("a published file that already exists is never overwritten", async () => {
+    const prisma = await makePrisma();
+    try {
+      const { backupId, http } = await freshRemotePair(prisma);
+      const squatter = path.join(scratchDir, "published", `${backupId}.manifest.json`);
+      await fs.writeFile(squatter, "pre-existing");
+      await assert.rejects(
+        downloadAndVerifyDriveBackup(backupId, buildDeps({ http }, prisma)),
+        /refusing to overwrite an existing published file/
+      );
+      assert.equal(await fs.readFile(squatter, "utf8"), "pre-existing", "existing file untouched");
+      assert.ok(!(await fs.readdir(path.join(scratchDir, "published"))).includes(`${backupId}.bin`), "bin rolled back");
+      assert.equal(await prisma.backup.findUnique({ where: { id: backupId } }), null);
+      await fs.unlink(squatter);
+    } finally {
+      await prisma.$disconnect();
+    }
+  });
+});
+
+/**
+ * `runBackupDump` embeds `<cwd>/prisma/schema.prisma`; the verifier
+ * compares against the same path. Dumping from a temp cwd whose schema
+ * copy carries one extra comment line yields a genuinely
+ * schema-incompatible (but otherwise valid) backup for the real schema.
+ */
+async function produceRealBackupWithForeignSchema(prisma: PrismaClient) {
+  const realCwd = process.cwd();
+  const foreignCwd = await fs.mkdtemp(path.join(os.tmpdir(), "bis-foreign-schema-"));
+  await fs.mkdir(path.join(foreignCwd, "prisma"));
+  const schema = await fs.readFile(path.join(realCwd, "prisma", "schema.prisma"), "utf8");
+  await fs.writeFile(
+    path.join(foreignCwd, "prisma", "schema.prisma"),
+    schema + "\n// foreign-schema fixture\n"
+  );
+  process.chdir(foreignCwd);
+  try {
+    return await produceRealBackup(prisma);
+  } finally {
+    process.chdir(realCwd);
+    await fs.rm(foreignCwd, { recursive: true, force: true });
+  }
+}
+
 // ─── downloadAndVerifyDriveBackup — download failure ─────────────────────
 
 describe("downloadAndVerifyDriveBackup — download failure", () => {
@@ -531,7 +621,7 @@ describe("downloadAndVerifyDriveBackup — download failure", () => {
         buildDeps(
           {
             http,
-            overrideRemoteFileIds: {
+            remoteFileIds: {
               remoteBinFileId: "remote-bin-id-oversize",
               remoteManifestFileId: "remote-mf-id-oversize"
             }
@@ -569,7 +659,7 @@ describe("downloadAndVerifyDriveBackup — sanitization", () => {
         buildDeps(
           {
             http,
-            overrideRemoteFileIds: {
+            remoteFileIds: {
               remoteBinFileId: "remote-bin-id-sanitize",
               remoteManifestFileId: "remote-mf-id-sanitize"
             }

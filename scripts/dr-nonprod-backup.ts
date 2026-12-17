@@ -11,8 +11,10 @@
 //   * Writes to BACKUP_STORAGE_DIR (dedicated DR path, outside the app tree).
 //   * Does NOT contact Google Drive. Does NOT execute W.2 or W.3.
 
+import { prisma } from "../lib/db";
 import { runBackupDump } from "../lib/backup/dump";
 import { verifyBackup } from "../lib/backup/verify";
+import { assertDrDatabaseTarget } from "./dr-nonprod-guard";
 
 if (process.env.DR_ENVIRONMENT_LABEL !== "DR-NONPROD") {
   process.stderr.write(
@@ -20,8 +22,10 @@ if (process.env.DR_ENVIRONMENT_LABEL !== "DR-NONPROD") {
   );
   process.exit(1);
 }
+assertDrDatabaseTarget();
 
 async function main(): Promise<void> {
+  await assertDrDatabaseTarget(prisma);
   const dump = await runBackupDump({ kind: "MANUAL", createdById: null });
   process.stdout.write(
     `[dump] OK — backupId=${dump.backupId} sizeBytes=${dump.sizeBytes} rows=${dump.totalRows}\n`
@@ -43,11 +47,9 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
+  // Name only — Prisma error messages can embed connection details.
   process.stderr.write(
-    "DR backup failed: " +
-      (err instanceof Error ? err.constructor.name : "unknown") +
-      "\n" +
-      (err instanceof Error && err.message ? err.message + "\n" : "")
+    "DR backup failed: " + (err instanceof Error ? err.constructor.name : "unknown") + "\n"
   );
   process.exit(1);
 });

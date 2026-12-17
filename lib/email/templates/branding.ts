@@ -7,7 +7,7 @@ import { EMAIL_BRAND } from "../tokens";
 // â”€â”€â”€ Email branding config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // Reusable header/footer identity for admin-authored templates.
-// Persisted in `SiteContent("email.branding")` â€” no new Prisma model
+// Persisted in `SiteContent("email.branding")` — no new Prisma model
 // needed. Defaults are lifted from `lib/email/tokens.ts` so a fresh
 // deployment already renders coherent BIS 2027 branding without any
 // admin intervention.
@@ -45,7 +45,7 @@ export function defaultBranding(): EmailBranding {
     privacyUrl: "",
     termsUrl: "",
     logoUrl: null,
-    footerNote: `Â© 2027 ${EMAIL_BRAND.legalName}. Tous droits rÃ©servÃ©s.`,
+    footerNote: `© 2027 ${EMAIL_BRAND.legalName}. Tous droits réservés.`,
     socialLinkedIn: "",
     socialInstagram: "",
     socialFacebook: "",

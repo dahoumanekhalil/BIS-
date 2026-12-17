@@ -26,6 +26,7 @@ import {
   ResumableUploadHttpError,
   alignChunkBytesDown,
   initResumableSession,
+  isTrustedUploadSessionUri,
   putChunk,
   queryUploadOffset
 } from "../lib/backup/replication/resumable-upload";
@@ -262,7 +263,12 @@ describe("initResumableSession", () => {
       } catch (err) {
         assert.ok(err instanceof ResumableUploadHttpError);
         const e = err as ResumableUploadHttpError;
-        assert.equal(e.reason, "init_missing_location_header");
+        // Absent header → missing; present but not a trusted Google
+        // upload URI ("" / non-https / other host) → untrusted.
+        assert.equal(
+          e.reason,
+          badLoc === undefined ? "init_missing_location_header" : "init_untrusted_location_header"
+        );
       }
     }
   });
@@ -542,5 +548,65 @@ describe("ResumableUploadHttpError", () => {
       body: Buffer.alloc(0)
     };
     assert.equal(new ResumableUploadHttpError("x", respWithDate).retryAfterSeconds, null);
+  });
+});
+
+// ─── Session URI host pinning (security review LOW) ───────────────────────
+//
+// The session URI is persisted for crash-resume and is the target of every
+// chunk PUT. A tampered value must never cause a request to another host.
+
+describe("session URI trust check", () => {
+  test("accepts only https://www.googleapis.com/upload/…", () => {
+    assert.equal(isTrustedUploadSessionUri(FAKE_SESSION_URI), true);
+    for (const bad of [
+      "https://evil.example/upload/drive/v3/files?upload_id=x",
+      "https://www.googleapis.com.evil.example/upload/x",
+      "http://www.googleapis.com/upload/x",
+      "https://www.googleapis.com:8443/upload/x",
+      "https://user:pw@www.googleapis.com/upload/x",
+      "https://www.googleapis.com/drive/v3/files",
+      "not a url",
+      "",
+      null
+    ]) {
+      assert.equal(isTrustedUploadSessionUri(bad), false, String(bad));
+    }
+  });
+
+  test("init refuses a Location header pointing at another host", async () => {
+    const { http } = makeHttp([
+      () => response(200, { Location: "https://evil.example/upload/session/x" })
+    ]);
+    await assert.rejects(
+      initResumableSession({
+        http,
+        accessToken: FAKE_ACCESS_TOKEN,
+        folderId: FOLDER_ID,
+        fileName: "x.bin",
+        mimeType: "application/octet-stream",
+        totalBytes: 1024,
+        appProperties: {},
+        timeoutMs: 30_000
+      }),
+      (err: unknown) =>
+        err instanceof ResumableUploadHttpError &&
+        err.reason === "init_untrusted_location_header" &&
+        !err.message.includes("evil.example")
+    );
+  });
+
+  test("putChunk / queryUploadOffset send NOTHING to an untrusted session URI", async () => {
+    const { http, calls } = makeHttp([]);
+    const evil = "https://evil.example/upload/session/x";
+    await assert.rejects(
+      putChunk({ http, sessionUri: evil, chunk: Buffer.alloc(1024), startByte: 0, totalBytes: 1024, timeoutMs: 30_000 }),
+      (err: unknown) => err instanceof ResumableUploadHttpError && err.reason === "untrusted_session_uri"
+    );
+    await assert.rejects(
+      queryUploadOffset({ http, sessionUri: evil, totalBytes: 1024, timeoutMs: 30_000 }),
+      (err: unknown) => err instanceof ResumableUploadHttpError && err.reason === "untrusted_session_uri"
+    );
+    assert.equal(calls.length, 0, "no request may be issued");
   });
 });

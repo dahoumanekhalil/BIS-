@@ -67,6 +67,12 @@ import {
   remoteBinFileName,
   remoteManifestFileName
 } from "./uploader";
+import {
+  StaleReplicationRowError,
+  completedExpectation,
+  updateReplicationRowFenced,
+  type ReplicationRowExpectation
+} from "./fence";
 
 // ─── Public types ─────────────────────────────────────────────────────────
 
@@ -117,6 +123,8 @@ export async function verifyRemoteMetadata(
 ): Promise<VerifyRemoteResult> {
   const { rep, backup, guard } = await loadPreconditions(deps.prisma, replicationId);
   if (guard) return guard;
+  // Every write below is fenced on the COMPLETED state just read (./fence.ts).
+  const expect = completedExpectation(rep);
   assertSafeId("folderId", deps.folderId);
 
   try {
@@ -132,7 +140,7 @@ export async function verifyRemoteMetadata(
     if (binOk !== "ok") {
       return await recordFailure(
         deps,
-        replicationId,
+        expect,
         "REMOTE_VERIFICATION_FAILED",
         `REMOTE_VERIFICATION_FAILED: ${binOk} (.bin)`
       );
@@ -149,24 +157,21 @@ export async function verifyRemoteMetadata(
     if (manifestOk !== "ok") {
       return await recordFailure(
         deps,
-        replicationId,
+        expect,
         "REMOTE_VERIFICATION_FAILED",
         `REMOTE_VERIFICATION_FAILED: ${manifestOk} (manifest)`
       );
     }
   } catch (err) {
-    return await handleThrown(deps, replicationId, err);
+    return await handleThrown(deps, expect, err);
   }
 
   const verifiedAt = deps.now();
-  await deps.prisma.backupReplication.update({
-    where: { id: replicationId },
-    data: {
-      lastVerifyLevel: "METADATA_ONLY",
-      lastVerifiedAt: verifiedAt,
-      errorCode: "NONE",
-      errorMessage: null
-    }
+  await updateReplicationRowFenced(deps.prisma, expect, {
+    lastVerifyLevel: "METADATA_ONLY",
+    lastVerifiedAt: verifiedAt,
+    errorCode: "NONE",
+    errorMessage: null
   });
   // Silence unused-lint: backup is read for the guard only.
   void backup;
@@ -181,6 +186,8 @@ export async function verifyRemoteFullSha256(
 ): Promise<VerifyRemoteResult> {
   const { rep, backup, guard } = await loadPreconditions(deps.prisma, replicationId);
   if (guard) return guard;
+  // Every write below is fenced on the COMPLETED state just read (./fence.ts).
+  const expect = completedExpectation(rep);
   assertSafeId("backupId", rep.backupId);
 
   const stagingDir = await mkdtemp(
@@ -205,7 +212,7 @@ export async function verifyRemoteFullSha256(
     if (typeof expectedSha !== "string" || expectedSha.length !== 64) {
       return await recordFailure(
         deps,
-        replicationId,
+        expect,
         "CONFIGURATION_ERROR",
         "CONFIGURATION_ERROR: local Backup.contentSha256 missing or malformed"
       );
@@ -213,22 +220,19 @@ export async function verifyRemoteFullSha256(
     if (dl.sha256Hex !== expectedSha) {
       return await recordFailure(
         deps,
-        replicationId,
+        expect,
         "REMOTE_CHECKSUM_MISMATCH",
         "REMOTE_CHECKSUM_MISMATCH: downloaded .bin SHA-256 does not match Backup.contentSha256"
       );
     }
 
     const verifiedAt = deps.now();
-    await deps.prisma.backupReplication.update({
-      where: { id: replicationId },
-      data: {
-        lastVerifyLevel: "FULL_SHA256",
-        lastVerifiedAt: verifiedAt,
-        attestedContentSha256: dl.sha256Hex,
-        errorCode: "NONE",
-        errorMessage: null
-      }
+    await updateReplicationRowFenced(deps.prisma, expect, {
+      lastVerifyLevel: "FULL_SHA256",
+      lastVerifiedAt: verifiedAt,
+      attestedContentSha256: dl.sha256Hex,
+      errorCode: "NONE",
+      errorMessage: null
     });
     return {
       outcome: "OK",
@@ -236,7 +240,7 @@ export async function verifyRemoteFullSha256(
       attestedContentSha256: dl.sha256Hex
     };
   } catch (err) {
-    return await handleThrown(deps, replicationId, err);
+    return await handleThrown(deps, expect, err);
   } finally {
     if (downloadedPath !== null) {
       await deleteStagedFile(downloadedPath).catch(() => undefined);
@@ -394,7 +398,7 @@ async function checkRemoteObject(
 
 async function recordFailure(
   deps: VerifyRemoteDeps,
-  replicationId: string,
+  expect: ReplicationRowExpectation,
   errorCode: BackupReplicationErrorCode,
   sanitizedMessage: string
 ): Promise<VerifyRemoteResult> {
@@ -402,17 +406,14 @@ async function recordFailure(
   // status still reflects "upload + metadata verify passed at some
   // point". The mismatch surfaces as errorCode + errorMessage; the
   // UI reads that via the label helper. NEVER change status here.
-  await deps.prisma.backupReplication.update({
-    where: { id: replicationId },
-    data: {
-      errorCode,
-      errorMessage: truncateSanitizedMessage(sanitizedMessage, 512),
-      // lastVerifiedAt is bumped so an operator can see WHEN the
-      // failure was observed. lastVerifyLevel is UNCHANGED — a prior
-      // successful METADATA_ONLY / FULL_SHA256 remains the last
-      // known-good level.
-      lastVerifiedAt: deps.now()
-    }
+  await updateReplicationRowFenced(deps.prisma, expect, {
+    errorCode,
+    errorMessage: truncateSanitizedMessage(sanitizedMessage, 512),
+    // lastVerifiedAt is bumped so an operator can see WHEN the
+    // failure was observed. lastVerifyLevel is UNCHANGED — a prior
+    // successful METADATA_ONLY / FULL_SHA256 remains the last
+    // known-good level.
+    lastVerifiedAt: deps.now()
   });
   return {
     outcome: "MISMATCH",
@@ -441,12 +442,14 @@ function truncateSanitizedMessage(msg: string, byteLimit: number): string {
 
 async function handleThrown(
   deps: VerifyRemoteDeps,
-  replicationId: string,
+  expect: ReplicationRowExpectation,
   err: unknown
 ): Promise<VerifyRemoteResult> {
+  // A stale row identity (./fence.ts) is never recorded as a failure.
+  if (err instanceof StaleReplicationRowError) throw err;
   if (err instanceof GoogleDriveOperationError) {
-    return await recordFailure(deps, replicationId, err.code, err.message);
+    return await recordFailure(deps, expect, err.code, err.message);
   }
   const c = classifyGoogleError(err);
-  return await recordFailure(deps, replicationId, c.code, c.sanitizedMessage);
+  return await recordFailure(deps, expect, c.code, c.sanitizedMessage);
 }

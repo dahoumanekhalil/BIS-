@@ -41,7 +41,10 @@ import { promises as fs } from "node:fs";
 import { prisma } from "@/lib/db";
 import { canWithOverrides, type Permission } from "@/lib/admin/rbac";
 import { audit } from "@/lib/admin/audit";
+import { MAX_ADMIN_PASSWORD_LEN, verifyPassword } from "@/lib/admin/password";
+import { isBlocked, record, reset } from "@/lib/rate-limit";
 import { loadBackupStorageDir } from "@/lib/backup/config";
+import { timingSafeStringEquals } from "@/lib/backup/crypto";
 
 import {
   assertGoogleDriveEnabled,
@@ -55,8 +58,9 @@ import {
   getGoogleDriveClient,
   getResolvedGoogleDriveHttpTimeoutMs
 } from "./drive-client";
-import { resolveGoogleDriveFolder } from "./folder";
-import { defaultHttpClient } from "./http";
+import { boundedDriveApi, withDeadline } from "./drive-timeout";
+import { resolveGoogleDriveFolder, type DriveFolderApi } from "./folder";
+import { defaultHttpClient, type HttpClient } from "./http";
 import {
   reconcileReplicationRemote,
   type ReconcileReplicationDeps
@@ -69,12 +73,24 @@ import {
 } from "./verify-remote";
 import {
   downloadAndVerifyDriveBackup,
-  type RemoteRestoreDeps,
   type RemoteRestoreOutcome
 } from "./restore-remote";
+import {
+  discoverRemoteBackup,
+  type RemoteDiscoveryOutcome
+} from "./remote-discovery";
+import {
+  checkRemoteRestoreTarget,
+  clearRemoteRestoreTargetMarker
+} from "./restore-target";
 import { REPLICATION_DESTINATION } from "./uploader";
 import { GoogleDriveOperationError } from "./errors";
 import { classifyGoogleError } from "./classifier";
+import {
+  StaleReplicationRowError,
+  rekeyFailedReplicationRowForRetry,
+  updateReplicationRowFenced
+} from "./fence";
 
 // ─── Public types ─────────────────────────────────────────────────────────
 
@@ -96,6 +112,8 @@ export type ReplicationServiceErrorCode =
   | "CONFIGURATION_ERROR"
   | "REPLICATION_ERROR"
   | "CONFIRMATION_INVALID"
+  | "RATE_LIMITED"
+  | "RESTORE_TARGET_REFUSED"
   | "INTERNAL";
 
 export type ReplicationServiceResult<T> =
@@ -120,6 +138,7 @@ class ReplicationServiceError extends Error {
 
 const PUBLIC_MESSAGE: Record<ReplicationServiceErrorCode, string> = {
   UNAUTHORIZED: "Permission refusée.",
+  RATE_LIMITED: "Trop de tentatives — veuillez réessayer plus tard.",
   INVALID_INPUT: "Entrée invalide.",
   NOT_FOUND: "Réplication introuvable pour cette sauvegarde.",
   STATE_CONFLICT:
@@ -128,6 +147,8 @@ const PUBLIC_MESSAGE: Record<ReplicationServiceErrorCode, string> = {
     "Configuration Google Drive incomplète — action refusée.",
   REPLICATION_ERROR: "L’opération distante a échoué.",
   CONFIRMATION_INVALID: "Confirmation ou mot de passe invalide.",
+  RESTORE_TARGET_REFUSED:
+    "Cette base n’est pas une cible de restauration DR désignée — restauration depuis Drive refusée.",
   INTERNAL: "Erreur interne — voir les logs pour l’operationId indiqué."
 };
 
@@ -143,7 +164,7 @@ const verifyLevelSchema = z.enum(["METADATA", "FULL_SHA256"]);
 const restoreInputSchema = z.object({
   backupId: backupIdSchema,
   confirmationPhrase: z.string().min(1).max(200),
-  adminPassword: z.string().min(1).max(1024)
+  adminPassword: z.string().min(1).max(MAX_ADMIN_PASSWORD_LEN)
 });
 
 // ─── Permission helper ─────────────────────────────────────────────────────
@@ -169,6 +190,82 @@ async function assertReplicationPermission(
       `actor=${actor.id} role=${actor.role} needed=${perm}`
     );
   }
+}
+
+// ─── Remote-restore re-authentication pre-flight ──────────────────────────
+
+/**
+ * Same checks as `runRestore` steps 3–5 (active actor row, no role drift,
+ * confirmation phrase + password re-auth), run before any Drive I/O.
+ * Phrase and password are both evaluated unconditionally so a wrong
+ * phrase is not distinguishable from a wrong password by timing.
+ */
+async function assertRestoreReauth(
+  operationId: string,
+  actor: Actor,
+  backupId: string,
+  confirmationPhrase: string,
+  adminPassword: string
+): Promise<void> {
+  const actorRow = await prisma.adminUser.findUnique({
+    where: { id: actor.id },
+    select: { role: true, passwordHash: true, status: true }
+  });
+  if (!actorRow || actorRow.status !== "ACTIVE" || actorRow.role !== actor.role) {
+    throw new ReplicationServiceError(
+      "UNAUTHORIZED",
+      PUBLIC_MESSAGE.UNAUTHORIZED,
+      "actor row missing, inactive, or role drift"
+    );
+  }
+  const {
+    restoreConfirmationPhrase,
+    restoreReauthRateKey,
+    RESTORE_REAUTH_FAILS_PER_ACTOR
+  } = await import("@/lib/backup/restore");
+  // Same per-actor bucket as `runRestore`; checked before scrypt.
+  const reauthKey = restoreReauthRateKey(actor.id);
+  if (isBlocked(reauthKey, RESTORE_REAUTH_FAILS_PER_ACTOR)) {
+    await audit({
+      userId: actor.id,
+      action: "backup.replication.restore.reauth_failed",
+      entity: "Backup",
+      entityId: backupId,
+      meta: { operationId, backupId, reason: "rate_limited" }
+    });
+    throw new ReplicationServiceError(
+      "RATE_LIMITED",
+      PUBLIC_MESSAGE.RATE_LIMITED,
+      "restore re-auth throttled"
+    );
+  }
+  const phraseOk = timingSafeStringEquals(
+    confirmationPhrase,
+    restoreConfirmationPhrase(backupId)
+  );
+  const passwordOk = verifyPassword(adminPassword, actorRow.passwordHash);
+  if (!(phraseOk && passwordOk)) {
+    record(reauthKey);
+    // Correlatable to the target backup (the generic `.failure` row
+    // written by runOrCatch carries no backupId). Categorical reason only.
+    await audit({
+      userId: actor.id,
+      action: "backup.replication.restore.reauth_failed",
+      entity: "Backup",
+      entityId: backupId,
+      meta: {
+        operationId,
+        backupId,
+        reason: phraseOk ? "password_mismatch" : "phrase_mismatch"
+      }
+    });
+    throw new ReplicationServiceError(
+      "CONFIRMATION_INVALID",
+      PUBLIC_MESSAGE.CONFIRMATION_INVALID,
+      phraseOk ? "password mismatch" : "phrase mismatch"
+    );
+  }
+  reset(reauthKey);
 }
 
 // ─── Fail-closed configuration gate (§Q.3) ────────────────────────────────
@@ -268,27 +365,38 @@ export async function retryReplicationService(input: {
       );
     }
 
-    // Reset FAILED's attempt count so the backoff cap does not
-    // immediately re-fire. RETRYABLE_FAILURE preserves attemptCount
-    // (the row was already re-attempting).
+    // Compare-and-set on exactly the state read (./fence.ts): a row that
+    // was rehydrated, claimed, completed, restored or retried in between
+    // matches nothing → STATE_CONFLICT, nothing written.
+    //   RETRYABLE_FAILURE → PENDING, attemptCount preserved (the row was
+    //     already re-attempting).
+    //   FAILED → PENDING with attemptCount RESET to 0 so the backoff cap
+    //     does not immediately re-fire. Resetting the counter would let a
+    //     pre-retry ownership token match again, so the row is re-keyed
+    //     (new id) instead of updated in place.
     const attemptResetTo =
       rep.status === "FAILED" ? 0 : rep.attemptCount;
-    await prisma.backupReplication.update({
-      where: { id: rep.id },
-      data: {
-        status: "PENDING",
-        attemptCount: attemptResetTo,
-        errorCode: "NONE",
-        errorMessage: null,
-        nextRetryAt: null
-      }
-    });
+    let currentId = rep.id;
+    if (rep.status === "FAILED") {
+      currentId = await rekeyFailedReplicationRowForRetry(prisma, rep);
+    } else {
+      await updateReplicationRowFenced(
+        prisma,
+        { id: rep.id, status: "RETRYABLE_FAILURE", attemptCount: rep.attemptCount },
+        {
+          status: "PENDING",
+          errorCode: "NONE",
+          errorMessage: null,
+          nextRetryAt: null
+        }
+      );
+    }
 
     await audit({
       userId: input.actor.id,
       action: "backup.replication.retry",
       entity: "BackupReplication",
-      entityId: rep.id,
+      entityId: currentId,
       meta: {
         operationId,
         backupId,
@@ -296,6 +404,7 @@ export async function retryReplicationService(input: {
         nextStatus: "PENDING",
         previousAttemptCount: rep.attemptCount,
         nextAttemptCount: attemptResetTo,
+        ...(currentId !== rep.id ? { previousReplicationId: rep.id } : {}),
         actorRole: input.actor.role
       }
     });
@@ -455,7 +564,7 @@ export async function reconcileRemoteService(input: {
 
       const deps: ReconcileReplicationDeps = {
         prisma,
-        drive: getGoogleDriveClient(),
+        drive: boundedDriveApi(getGoogleDriveClient(), loadGoogleDriveConfig().httpTimeoutMs),
         now: () => new Date()
       };
       const before = { status: rep.status, errorCode: rep.errorCode };
@@ -493,28 +602,104 @@ export async function reconcileRemoteService(input: {
 }
 
 // ─── Restore from Drive ────────────────────────────────────────────────────
+//
+// Disaster recovery into a FRESH, dedicated restore target. The remote
+// artifacts are the source of truth: they are discovered in Drive
+// (`remote-discovery.ts`), downloaded into isolated staging, verified
+// by the existing verifier, and only then handed to the existing
+// `runRestore` engine. No local `Backup` / `BackupReplication` row is
+// required (or allowed — see REFUSED_LOCAL_ALREADY_PRESENT) beforehand.
+//
+// Gate order — every check before the first Drive request:
+//   1. `backup.replication.restore` AND `backup.restore`
+//   2. input validation
+//   3. restore-target isolation (`restore-target.ts`, DB-only; before
+//      re-auth so a non-target database never evaluates the password)
+//   4. re-authentication (phrase + password, throttled)
+//   5. no local Backup row for this id (DB-only)
+//   6. one remote restore at a time in this process (bounds staging use)
+//   7. Drive configuration gate (flag + credentials)
+// Only then are the OAuth token and Drive client built. After a
+// successful restore the single-use target marker is cleared.
+
+let remoteRestoreInFlight = false;
 
 export type RestoreFromDriveOutcome =
   | "OK"
   | "REFUSED_LOCAL_ALREADY_PRESENT"
-  | "REFUSED_NOT_REPLICATED"
+  | "REMOTE_NOT_FOUND"
+  | "REMOTE_AMBIGUOUS"
+  | "REMOTE_IDENTITY_MISMATCH"
   | "VERIFY_FAILED"
+  | "SCHEMA_INCOMPATIBLE"
   | "DOWNLOAD_FAILED"
   | "RESTORE_FAILED";
 
-export async function restoreFromDriveService(input: {
+type RestoreFromDriveInput = {
   actor: Actor;
   backupId: string;
   confirmationPhrase: string;
   adminPassword: string;
-}): Promise<
-  ReplicationServiceResult<{
-    backupId: string;
-    outcome: RestoreFromDriveOutcome;
-    restoreOperationId?: string;
-    downloadedRemoteBinFileId?: string;
-  }>
-> {
+};
+
+type RestoreFromDriveResult = ReplicationServiceResult<{
+  backupId: string;
+  outcome: RestoreFromDriveOutcome;
+  restoreOperationId?: string;
+  /**
+   * Set on `OK` only. `false` means the single-use restore-target marker
+   * could NOT be removed: the operator must clear it before this database
+   * goes into service (surfaced by the UI and the DR driver).
+   */
+  targetMarkerCleared?: boolean;
+}>;
+
+/** Drive transport for a remote restore. Built only after every gate. */
+export type RemoteRestoreDriveDeps = {
+  drive: DriveFolderApi;
+  http: HttpClient;
+  accessToken: string;
+  folderIdFromEnv: string | null;
+  httpTimeoutMs: number;
+};
+
+async function buildRemoteRestoreDriveDeps(): Promise<RemoteRestoreDriveDeps> {
+  const cfg = loadGoogleDriveConfig();
+  return {
+    drive: boundedDriveApi(getGoogleDriveClient(), cfg.httpTimeoutMs),
+    http: defaultHttpClient(),
+    accessToken: await withDeadline(getGoogleDriveAccessToken(), cfg.httpTimeoutMs, "Google OAuth access-token request"),
+    folderIdFromEnv: cfg.folderIdFromEnv,
+    httpTimeoutMs: getResolvedGoogleDriveHttpTimeoutMs() ?? 90_000
+  };
+}
+
+export async function restoreFromDriveService(
+  input: RestoreFromDriveInput
+): Promise<RestoreFromDriveResult> {
+  return runRestoreFromDrive(input, buildRemoteRestoreDriveDeps);
+}
+
+/**
+ * Test seam: the identical pipeline with an injected Drive transport
+ * (fake Drive API + fake HTTP + fake token). Every gate, the target
+ * guard, the verifier and `runRestore` run unchanged. Unavailable in
+ * production.
+ */
+export async function _restoreFromDriveServiceWithDriveDepsForTesting(
+  input: RestoreFromDriveInput,
+  driveDeps: () => Promise<RemoteRestoreDriveDeps>
+): Promise<RestoreFromDriveResult> {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("test seam unavailable in production");
+  }
+  return runRestoreFromDrive(input, driveDeps);
+}
+
+async function runRestoreFromDrive(
+  input: RestoreFromDriveInput,
+  driveDepsFactory: () => Promise<RemoteRestoreDriveDeps>
+): Promise<RestoreFromDriveResult> {
   const operationId = randomUUID();
   return runOrCatch(
     operationId,
@@ -543,146 +728,274 @@ export async function restoreFromDriveService(input: {
       }
       const { backupId, confirmationPhrase, adminPassword } = parsed.data;
 
-      await assertDriveReady();
+      const auditRestore = (
+        action: `backup.replication.${string}`,
+        meta: Record<string, string | number | null>
+      ) =>
+        audit({
+          userId: input.actor.id,
+          action,
+          entity: "Backup",
+          entityId: backupId,
+          meta: { operationId, backupId, ...meta }
+        });
 
-      await audit({
-        userId: input.actor.id,
-        action: "backup.replication.restore.request",
-        entity: "Backup",
-        entityId: backupId,
-        meta: {
-          operationId,
-          backupId,
-          actorId: input.actor.id,
-          actorRole: input.actor.role
-        }
-      });
-
-      const rep = await prisma.backupReplication.findUnique({
-        where: {
-          backupId_destination: {
-            backupId,
-            destination: REPLICATION_DESTINATION
-          }
-        },
-        select: {
-          status: true,
-          remoteBinFileId: true
-        }
-      });
-
-      const timeoutMs =
-        getResolvedGoogleDriveHttpTimeoutMs() ?? 90_000;
-
-      // Phase 1: download + verify. Emits download.start / download.success.
-      await audit({
-        userId: input.actor.id,
-        action: "backup.replication.download.start",
-        entity: "Backup",
-        entityId: backupId,
-        meta: {
-          operationId,
-          backupId,
-          // remoteBinFileId is not a secret (appears in Drive URLs).
-          remoteBinFileId: rep?.remoteBinFileId ?? null
-        }
-      });
-
-      const deps: RemoteRestoreDeps = {
-        prisma,
-        http: defaultHttpClient(),
-        accessToken: await getGoogleDriveAccessToken(),
-        now: () => new Date(),
-        httpTimeoutMs: timeoutMs
-      };
-
-      let downloadOutcome: RemoteRestoreOutcome;
-      try {
-        downloadOutcome = await downloadAndVerifyDriveBackup(backupId, deps);
-      } catch (err) {
-        const classified = classifyGoogleErrorForService(err);
+      // Target isolation — the destination must be an explicitly
+      // designated DR restore database. DB-only, no secret handled, so it
+      // runs BEFORE re-auth: on any other database (production included)
+      // the password is never evaluated and the shared per-admin re-auth
+      // bucket is never touched.
+      const target = await checkRemoteRestoreTarget(prisma);
+      if (!target.ok) {
+        await auditRestore("backup.replication.restore.target_refused", {
+          reason: target.reason
+        });
         throw new ReplicationServiceError(
-          "REPLICATION_ERROR",
-          PUBLIC_MESSAGE.REPLICATION_ERROR,
-          `code=${classified.code}`
+          "RESTORE_TARGET_REFUSED",
+          PUBLIC_MESSAGE.RESTORE_TARGET_REFUSED,
+          `reason=${target.reason}`
         );
       }
 
-      if (downloadOutcome.outcome === "REFUSED_LOCAL_ALREADY_PRESENT") {
-        return {
-          backupId,
-          outcome: "REFUSED_LOCAL_ALREADY_PRESENT" as const
-        };
-      }
-      if (downloadOutcome.outcome === "REFUSED_NOT_REPLICATED") {
-        return {
-          backupId,
-          outcome: "REFUSED_NOT_REPLICATED" as const
-        };
-      }
-      if (downloadOutcome.outcome === "VERIFY_FAILED") {
-        return {
-          backupId,
-          outcome: "VERIFY_FAILED" as const
-        };
-      }
-      if (downloadOutcome.outcome === "DOWNLOAD_FAILED") {
-        return {
-          backupId,
-          outcome: "DOWNLOAD_FAILED" as const
-        };
-      }
+      // Re-authenticate BEFORE any Drive I/O, file promotion, or Backup
+      // row insert. `runRestore` repeats this check (defence in depth),
+      // but by then the download has already happened — a stolen session
+      // without the password must not be able to trigger it.
+      await assertRestoreReauth(operationId, input.actor, backupId, confirmationPhrase, adminPassword);
 
-      // LOCAL_BACKUP_MATERIALIZED — a fresh Backup row + published files
-      // now exist. Fire the download.success audit and hand off to the
-      // existing Phase 7 restore engine.
-      await audit({
-        userId: input.actor.id,
-        action: "backup.replication.download.success",
-        entity: "Backup",
-        entityId: backupId,
-        meta: {
-          operationId,
-          backupId,
-          // sizeBytes is available via the Backup row we just inserted.
-          binPath: undefined
-        }
+      // A local row means this database already holds the backup (it is
+      // the source, or a previous recovery materialized it): the
+      // operator uses the local restore instead (§N.3 step 5).
+      const existing = await prisma.backup.findUnique({
+        where: { id: backupId },
+        select: { id: true }
       });
+      if (existing) {
+        await auditRestore("backup.replication.restore.refused", {
+          outcome: "REFUSED_LOCAL_ALREADY_PRESENT"
+        });
+        return { backupId, outcome: "REFUSED_LOCAL_ALREADY_PRESENT" as const };
+      }
 
-      // Phase 2: chain into the existing restore pipeline. It re-checks
-      // `backup.restore`, re-runs confirmation + password verification,
-      // creates a safety snapshot, and applies destructively.
-      const { runRestore } = await import("@/lib/backup/restore");
-      const restoreResult = await runRestore({
-        actor: input.actor,
-        backupId,
-        confirmationPhrase,
-        adminPassword,
-        force: false
-      });
+      // Every remote restore stages up to MAX_BIN_BYTES; never run two at
+      // once in a process. (runRestore additionally refuses overlapping
+      // restores across processes via its RestoreOperation guard.)
+      if (remoteRestoreInFlight) {
+        throw new ReplicationServiceError(
+          "STATE_CONFLICT",
+          PUBLIC_MESSAGE.STATE_CONFLICT,
+          "remote restore already in flight"
+        );
+      }
+      remoteRestoreInFlight = true;
+      try {
+        await assertDriveReadyForRemoteRestore();
 
-      if (!restoreResult.ok) {
-        if (restoreResult.code === "CONFIRMATION_INVALID") {
+        const singleton = await prisma.backupReplicationConfig.findUnique({
+          where: { id: "google_drive" },
+          select: { folderId: true, folderName: true, folderMarker: true }
+        });
+        if (!singleton) {
           throw new ReplicationServiceError(
-            "CONFIRMATION_INVALID",
-            PUBLIC_MESSAGE.CONFIRMATION_INVALID,
-            `restore code=${restoreResult.code}`
+            "CONFIGURATION_ERROR",
+            PUBLIC_MESSAGE.CONFIGURATION_ERROR,
+            "BackupReplicationConfig singleton row missing"
           );
         }
+
+        await auditRestore("backup.replication.restore.request", {
+          actorId: input.actor.id,
+          actorRole: input.actor.role
+        });
+
+        // Every gate passed — only now is the OAuth token fetched.
+        const driveDeps = await driveDepsFactory();
+
+        // Phase 1: discover the two artifacts in the app-managed folder.
+        let discovery: RemoteDiscoveryOutcome;
+        try {
+          discovery = await discoverRemoteBackup(
+            {
+              drive: driveDeps.drive,
+              folderIdFromEnv: driveDeps.folderIdFromEnv,
+              dbFolderId: singleton.folderId,
+              folderMarker: singleton.folderMarker,
+              expectedFolderName: singleton.folderName
+            },
+            backupId
+          );
+        } catch (err) {
+          const classified = classifyGoogleErrorForService(err);
+          await auditRestore("backup.replication.discovery.failure", {
+            errorCode: classified.code
+          });
+          throw new ReplicationServiceError(
+            classified.code === "CONFIGURATION_ERROR"
+              ? "CONFIGURATION_ERROR"
+              : "REPLICATION_ERROR",
+            classified.code === "CONFIGURATION_ERROR"
+              ? PUBLIC_MESSAGE.CONFIGURATION_ERROR
+              : PUBLIC_MESSAGE.REPLICATION_ERROR,
+            `discovery code=${classified.code}`
+          );
+        }
+        if (discovery.outcome !== "FOUND") {
+          const outcome =
+            discovery.outcome === "NOT_FOUND"
+              ? ("REMOTE_NOT_FOUND" as const)
+              : discovery.outcome === "AMBIGUOUS"
+                ? ("REMOTE_AMBIGUOUS" as const)
+                : ("REMOTE_IDENTITY_MISMATCH" as const);
+          await auditRestore("backup.replication.discovery.failure", {
+            outcome,
+            artifact: discovery.artifact
+          });
+          return { backupId, outcome };
+        }
+        const found = discovery.backup;
+        // File ids are not secrets (they appear in Drive URLs).
+        await auditRestore("backup.replication.discovery.success", {
+          folderSource: found.folderSource,
+          remoteBinFileId: found.remoteBinFileId,
+          remoteManifestFileId: found.remoteManifestFileId
+        });
+
+        // Phase 2: download into isolated staging + verify + materialize.
+        await auditRestore("backup.replication.download.start", {
+          remoteBinFileId: found.remoteBinFileId
+        });
+        let downloadOutcome: RemoteRestoreOutcome;
+        try {
+          downloadOutcome = await downloadAndVerifyDriveBackup(backupId, {
+            prisma,
+            http: driveDeps.http,
+            accessToken: driveDeps.accessToken,
+            now: () => new Date(),
+            httpTimeoutMs: driveDeps.httpTimeoutMs,
+            remoteFileIds: {
+              remoteBinFileId: found.remoteBinFileId,
+              remoteManifestFileId: found.remoteManifestFileId
+            }
+          });
+        } catch (err) {
+          const classified = classifyGoogleErrorForService(err);
+          await auditRestore("backup.replication.download.failure", {
+            errorCode: classified.code
+          });
+          throw new ReplicationServiceError(
+            "REPLICATION_ERROR",
+            PUBLIC_MESSAGE.REPLICATION_ERROR,
+            `code=${classified.code}`
+          );
+        }
+
+        if (downloadOutcome.outcome !== "LOCAL_BACKUP_MATERIALIZED") {
+          await auditRestore("backup.replication.download.failure", {
+            outcome: downloadOutcome.outcome,
+            errorCode:
+              downloadOutcome.outcome === "DOWNLOAD_FAILED"
+                ? downloadOutcome.errorCode
+                : downloadOutcome.outcome === "VERIFY_FAILED"
+                  ? downloadOutcome.code
+                  : null,
+            stage:
+              downloadOutcome.outcome === "VERIFY_FAILED"
+                ? downloadOutcome.stage
+                : null
+          });
+          return { backupId, outcome: downloadOutcome.outcome };
+        }
+
+        await auditRestore("backup.replication.download.success", {
+          sizeBytes: downloadOutcome.verified.sizeBytes,
+          totalRows: downloadOutcome.verified.totalRows,
+          contentSha256: downloadOutcome.verified.contentSha256
+        });
+
+        // Phase 3: chain into the existing restore pipeline. It re-checks
+        // `backup.restore`, re-runs confirmation + password verification,
+        // re-verifies the now-local copy, creates a safety snapshot, checks
+        // the actor exists in the source, and applies destructively.
+        const { runRestore } = await import("@/lib/backup/restore");
+        const restoreResult = await runRestore({
+          actor: input.actor,
+          backupId,
+          confirmationPhrase,
+          adminPassword,
+          force: false
+        });
+
+        if (!restoreResult.ok) {
+          await auditRestore("backup.replication.restore.failure", {
+            outcome: "RESTORE_FAILED",
+            restoreCode: restoreResult.code,
+            restoreOperationId: restoreResult.restoreOperationId ?? null
+          });
+          if (restoreResult.code === "CONFIRMATION_INVALID") {
+            throw new ReplicationServiceError(
+              "CONFIRMATION_INVALID",
+              PUBLIC_MESSAGE.CONFIRMATION_INVALID,
+              `restore code=${restoreResult.code}`
+            );
+          }
+          return {
+            backupId,
+            outcome: "RESTORE_FAILED" as const,
+            restoreOperationId: restoreResult.restoreOperationId
+          };
+        }
+
+        // Single-use target marker: a recovered database must not remain a
+        // Restore-from-Drive target once it is promoted to live service.
+        const markerCleared = await clearRemoteRestoreTargetMarker(prisma);
+        await auditRestore("backup.replication.restore.success", {
+          restoreOperationId: restoreResult.restoreOperationId ?? null,
+          targetMarkerCleared: markerCleared ? "yes" : "FAILED"
+        });
         return {
           backupId,
-          outcome: "RESTORE_FAILED" as const,
-          restoreOperationId: restoreResult.restoreOperationId
+          outcome: "OK" as const,
+          restoreOperationId: restoreResult.restoreOperationId,
+          targetMarkerCleared: markerCleared
         };
+      } finally {
+        remoteRestoreInFlight = false;
       }
-
-      return {
-        backupId,
-        outcome: "OK" as const,
-        restoreOperationId: restoreResult.restoreOperationId
-      };
     }
   );
+}
+
+/**
+ * The §Q.3 fail-closed gate, adapted for a fresh restore target: the
+ * flag must be on and the credentials well-formed, exactly as for every
+ * other action. A restore target may not have adopted a folder id yet
+ * (`NOT_BOOTSTRAPPED`) — that is fine, because discovery resolves the
+ * folder read-only by marker + name and never creates one (running the
+ * bootstrap script there could create an empty decoy folder). An env /
+ * DB folder-id `MISMATCH` or an unreadable state still refuses.
+ */
+async function assertDriveReadyForRemoteRestore(): Promise<void> {
+  try {
+    assertGoogleDriveEnabled();
+  } catch (err) {
+    if (err instanceof GoogleDriveConfigError) {
+      throw new ReplicationServiceError(
+        "CONFIGURATION_ERROR",
+        PUBLIC_MESSAGE.CONFIGURATION_ERROR,
+        `flag=${err.code}`
+      );
+    }
+    throw err;
+  }
+  const status = await googleDriveConfigStatus();
+  const folderOk = status.folder === "OK" || status.folder === "NOT_BOOTSTRAPPED";
+  if (status.flag !== "ENABLED" || status.credentials !== "OK" || !folderOk) {
+    throw new ReplicationServiceError(
+      "CONFIGURATION_ERROR",
+      PUBLIC_MESSAGE.CONFIGURATION_ERROR,
+      `flag=${status.flag} credentials=${status.credentials} folder=${status.folder}`
+    );
+  }
 }
 
 // ─── Bootstrap Drive folder ────────────────────────────────────────────────
@@ -723,7 +1036,7 @@ export async function bootstrapDriveFolderService(input: {
         );
       }
 
-      const drive = getGoogleDriveClient();
+      const drive = boundedDriveApi(getGoogleDriveClient(), cfg.httpTimeoutMs);
       let resolved: { folderId: string; source: "env" | "db" | "marker" };
       try {
         resolved = await resolveGoogleDriveFolder({
@@ -840,7 +1153,17 @@ async function runOrCatch<T>(
   try {
     const value = await body();
     return { ok: true, operationId, ...value };
-  } catch (err) {
+  } catch (caught) {
+    // The row was replaced under us (a local restore re-keyed it — see
+    // ./fence.ts). Nothing was written; the caller re-reads current state.
+    const err =
+      caught instanceof StaleReplicationRowError
+        ? new ReplicationServiceError(
+            "STATE_CONFLICT",
+            PUBLIC_MESSAGE.STATE_CONFLICT,
+            "stale replication row identity"
+          )
+        : caught;
     if (err instanceof ReplicationServiceError) {
       // Denied-attempt audit path.
       const suffix = err.code === "UNAUTHORIZED" ? "denied" : "failure";
@@ -910,7 +1233,7 @@ async function buildVerifyDeps(): Promise<VerifyRemoteDeps> {
     where: { id: "google_drive" },
     select: { folderId: true, folderMarker: true }
   });
-  const drive = getGoogleDriveClient();
+  const drive = boundedDriveApi(getGoogleDriveClient(), cfg.httpTimeoutMs);
   const resolved = await resolveGoogleDriveFolder({
     drive,
     folderIdFromEnv: cfg.folderIdFromEnv,
@@ -921,7 +1244,7 @@ async function buildVerifyDeps(): Promise<VerifyRemoteDeps> {
     prisma,
     drive,
     http: defaultHttpClient(),
-    accessToken: await getGoogleDriveAccessToken(),
+    accessToken: await withDeadline(getGoogleDriveAccessToken(), cfg.httpTimeoutMs, "Google OAuth access-token request"),
     folderId: resolved.folderId,
     stagingRoot,
     now: () => new Date(),

@@ -1,6 +1,12 @@
 import { scryptSync, randomBytes, timingSafeEqual } from "crypto";
 
 const KEYLEN = 64;
+
+// Upper bound for any admin password accepted by the app (login, re-auth,
+// restore, create / update / register). Bounds the scrypt input from a
+// hostile client and keeps every surface consistent — a password that one
+// form accepts must be usable on every other.
+export const MAX_ADMIN_PASSWORD_LEN = 1024;
 const N = 16384;
 const R = 8;
 const P = 1;

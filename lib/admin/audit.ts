@@ -1,5 +1,6 @@
 import "server-only";
 import { prisma } from "@/lib/db";
+import { safeErr } from "@/lib/log-safe";
 
 export async function audit({
   userId,
@@ -26,6 +27,6 @@ export async function audit({
     })
     .catch((err) => {
       // eslint-disable-next-line no-console
-      console.warn("[audit] failed to write log", err);
+      console.warn("[audit] failed to write log", safeErr(err));
     });
 }

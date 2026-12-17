@@ -149,6 +149,7 @@ export async function restoreFromDriveAction(input: {
     backupId: string;
     outcome: string;
     restoreOperationId?: string;
+    targetMarkerCleared?: boolean;
   }>
 > {
   const admin = await requireReplicationPermission(
@@ -178,7 +179,6 @@ export async function restoreFromDriveAction(input: {
 
 export async function bootstrapDriveFolderAction(): Promise<
   ReplicationServiceResult<{
-    folderId: string;
     source: "env" | "db" | "marker";
     audit: "bootstrap" | "discovered";
   }>
@@ -194,6 +194,14 @@ export async function bootstrapDriveFolderAction(): Promise<
   const result = await bootstrapDriveFolderService({
     actor: { id: admin.user.id, role: admin.user.role }
   });
-  if (result.ok) revalidate();
-  return result;
+  if (!result.ok) return result;
+  revalidate();
+  // The folder id is not a credential, but the browser has no use for it:
+  // return categorical labels only (the id stays server-side + in audit).
+  return {
+    ok: true,
+    operationId: result.operationId,
+    source: result.source,
+    audit: result.audit
+  };
 }

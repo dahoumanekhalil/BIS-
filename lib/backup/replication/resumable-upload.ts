@@ -68,6 +68,48 @@ export class ResumableUploadHttpError extends Error {
   }
 }
 
+// ─── Session URI trust check ──────────────────────────────────────────────
+
+/** The only host a resumable-upload session URI may point at. */
+export const DRIVE_UPLOAD_SESSION_HOST = "www.googleapis.com";
+
+/**
+ * A session URI is bearer-equivalent AND is the target of every chunk
+ * PUT of the encrypted backup. It arrives in a `Location` header and is
+ * persisted to the DB for crash-resume, so it is validated both when
+ * issued and every time it is used: https, exactly Google's upload
+ * host, default port, no userinfo, `/upload/` path. A tampered DB row
+ * can therefore never redirect backup bytes to another host.
+ */
+export function isTrustedUploadSessionUri(uri: unknown): uri is string {
+  if (typeof uri !== "string") return false;
+  let u: URL;
+  try {
+    u = new URL(uri);
+  } catch {
+    return false;
+  }
+  return (
+    u.protocol === "https:" &&
+    u.hostname === DRIVE_UPLOAD_SESSION_HOST &&
+    u.port === "" &&
+    u.username === "" &&
+    u.password === "" &&
+    u.pathname.startsWith("/upload/")
+  );
+}
+
+function assertTrustedUploadSessionUri(uri: string): void {
+  if (!isTrustedUploadSessionUri(uri)) {
+    // Status 0: no request was sent. Message carries no part of the URI.
+    throw new ResumableUploadHttpError("untrusted_session_uri", {
+      status: 0,
+      headers: {},
+      body: Buffer.alloc(0)
+    });
+  }
+}
+
 // ─── Session initiation (§G.2 step 1) ──────────────────────────────────────
 
 export type InitResumableSessionInput = {
@@ -124,8 +166,11 @@ export async function initResumableSession(
     throw new ResumableUploadHttpError("init_failed", resp);
   }
   const location = resp.headers["location"];
-  if (typeof location !== "string" || !location.startsWith("https://")) {
+  if (typeof location !== "string") {
     throw new ResumableUploadHttpError("init_missing_location_header", resp);
+  }
+  if (!isTrustedUploadSessionUri(location)) {
+    throw new ResumableUploadHttpError("init_untrusted_location_header", resp);
   }
   return { sessionUri: location };
 }
@@ -190,6 +235,7 @@ export async function putChunk(
     );
   }
   const endByte = rawEnd;
+  assertTrustedUploadSessionUri(input.sessionUri);
   const req: HttpRequest = {
     url: input.sessionUri,
     method: "PUT",
@@ -232,6 +278,7 @@ export type QueryUploadOffsetResult =
 export async function queryUploadOffset(
   input: QueryUploadOffsetInput
 ): Promise<QueryUploadOffsetResult> {
+  assertTrustedUploadSessionUri(input.sessionUri);
   const req: HttpRequest = {
     url: input.sessionUri,
     method: "PUT",
