@@ -26,11 +26,15 @@ export type ResolvedTemplate =
   | { kind: "code"; key: string; subject: string; content: (typeof EMAIL_TEMPLATES)[number]["content"] };
 
 export async function resolveTemplate(key: string): Promise<ResolvedTemplate | null> {
-  const dbRow = await prisma.emailTemplate.findFirst({
-    where: { key, isActive: true }
-  });
-  if (dbRow) return { kind: "db", row: dbRow };
   const codeTpl = EMAIL_TEMPLATES.find((t) => t.key === key);
+  // "system" templates are code-only (same rule as lib/email/queue.ts):
+  // a DB row with that key is never used.
+  if (codeTpl?.category !== "system") {
+    const dbRow = await prisma.emailTemplate.findFirst({
+      where: { key, isActive: true }
+    });
+    if (dbRow) return { kind: "db", row: dbRow };
+  }
   if (codeTpl) {
     return { kind: "code", key: codeTpl.key, subject: codeTpl.subject, content: codeTpl.content };
   }

@@ -1,4 +1,5 @@
 import type { EmailContent } from "@/lib/email/render";
+import { SITE_URL } from "@/lib/email/tokens";
 
 // Payment-removal Phase 3: the `payment` template category is retired
 // alongside the `paymentAmount` / `paymentRef` variables and the
@@ -78,7 +79,7 @@ export const EMAIL_VARIABLES = [
 
 export type EmailVarKey = (typeof EMAIL_VARIABLES)[number];
 
-const SITE = "https://bis-algeria.dz";
+const SITE = SITE_URL;
 
 export const EMAIL_TEMPLATES: EmailTemplate[] = [
   {
@@ -420,7 +421,7 @@ export const EMAIL_TEMPLATES: EmailTemplate[] = [
       eyebrow: "BIS 2027 · Sécurité du compte",
       heading: "Confirmez votre adresse email",
       paragraphs: [
-        "Bonjour {{firstName}}, votre compte a bien été créé sur bis-algeria.dz.",
+        `Bonjour {{firstName}}, votre compte a bien été créé sur ${new URL(SITE).host}.`,
         "Pour finaliser l'activation, confirmez votre adresse email en cliquant sur le bouton ci-dessous. Ce lien est valable {{expiresInHours}} heures."
       ],
       cta: { label: "Confirmer mon adresse", url: "{{verificationUrl}}" },
@@ -556,6 +557,85 @@ export const EMAIL_TEMPLATES: EmailTemplate[] = [
         "Émis à : {{issuedAt}}."
       ],
       note: "Ce message est un test technique. Aucune action n'est requise."
+    }
+  },
+  {
+    key: "digest-daily",
+    category: "system",
+    label: "Rapport quotidien (super admins)",
+    description:
+      "Rapport automatique envoyé aux super administrateurs (statistiques d'inscription, candidatures, accès, santé du système).",
+    subject: "[BIS 2027] {{reportTitle}} — {{periodLabel}}",
+    eyebrow: "BIS 2027 · Rapport",
+    content: {
+      eyebrow: "BIS 2027 · {{reportTitle}}",
+      heading: "Rapport quotidien",
+      paragraphs: [
+        "{{periodLabel}}",
+        "INSCRIPTIONS\n{{sectionRegistrations}}",
+        "CANDIDATURES ET CONTACT\n{{sectionApplications}}",
+        "ACCÈS ET BADGES\n{{sectionAccess}}",
+        "SANTÉ DU SYSTÈME\n{{sectionHealth}}",
+        "ALERTES\n{{sectionAlerts}}"
+      ],
+      infoCard: {
+        title: "Chiffres clés",
+        rows: [
+          { label: "Nouveaux inscrits", value: "{{statNewRegistrants}}" },
+          { label: "… via l'application", value: "{{statNewViaApp}}" },
+          { label: "… via le site web", value: "{{statNewViaWeb}}" },
+          { label: "… canal non déterminé", value: "{{statNewUnknown}}" },
+          { label: "Nouveaux comptes", value: "{{statNewAccounts}}" },
+          { label: "Comptes vérifiés", value: "{{statVerifiedAccounts}}" },
+          { label: "Total inscrits", value: "{{statTotalRegistrants}}" },
+          { label: "… dont application", value: "{{statTotalViaApp}}" },
+          { label: "… dont site web", value: "{{statTotalViaWeb}}" },
+          { label: "… dont non déterminé", value: "{{statTotalUnknown}}" },
+          { label: "Check-ins", value: "{{statCheckins}}" }
+        ]
+      },
+      cta: { label: "Ouvrir le tableau de bord", url: "{{adminUrl}}" },
+      note: "Rapport automatique réservé aux super administrateurs. Les chiffres sont calculés sur le fuseau horaire d'Alger."
+    }
+  },
+  {
+    key: "digest-weekly",
+    category: "system",
+    label: "Rapport hebdomadaire (super admins)",
+    description:
+      "Rapport automatique envoyé aux super administrateurs (statistiques d'inscription, candidatures, accès, santé du système).",
+    subject: "[BIS 2027] {{reportTitle}} — {{periodLabel}}",
+    eyebrow: "BIS 2027 · Rapport",
+    content: {
+      eyebrow: "BIS 2027 · {{reportTitle}}",
+      heading: "Rapport hebdomadaire",
+      paragraphs: [
+        "{{periodLabel}}",
+        "INSCRIPTIONS\n{{sectionRegistrations}}",
+        "CANDIDATURES ET CONTACT\n{{sectionApplications}}",
+        "ACCÈS ET BADGES\n{{sectionAccess}}",
+        "JOUR PAR JOUR\n{{sectionDaily}}",
+        "SANTÉ DU SYSTÈME\n{{sectionHealth}}",
+        "ALERTES\n{{sectionAlerts}}"
+      ],
+      infoCard: {
+        title: "Chiffres clés",
+        rows: [
+          { label: "Nouveaux inscrits", value: "{{statNewRegistrants}}" },
+          { label: "… via l'application", value: "{{statNewViaApp}}" },
+          { label: "… via le site web", value: "{{statNewViaWeb}}" },
+          { label: "… canal non déterminé", value: "{{statNewUnknown}}" },
+          { label: "Nouveaux comptes", value: "{{statNewAccounts}}" },
+          { label: "Comptes vérifiés", value: "{{statVerifiedAccounts}}" },
+          { label: "Total inscrits", value: "{{statTotalRegistrants}}" },
+          { label: "… dont application", value: "{{statTotalViaApp}}" },
+          { label: "… dont site web", value: "{{statTotalViaWeb}}" },
+          { label: "… dont non déterminé", value: "{{statTotalUnknown}}" },
+          { label: "Check-ins", value: "{{statCheckins}}" }
+        ]
+      },
+      cta: { label: "Ouvrir le tableau de bord", url: "{{adminUrl}}" },
+      note: "Rapport automatique réservé aux super administrateurs. Les chiffres sont calculés sur le fuseau horaire d'Alger."
     }
   }
 ];

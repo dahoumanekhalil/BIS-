@@ -88,7 +88,7 @@ const populatedChecks: Check[] = [
       /Algeria Brand Impact/,
       /Summit 2027/,
       /3-5 Janvier 2027/,
-      /CIC Alger/,
+      /Palais des Expositions/,
       // Client-side controls (server-rendered initial markup).
       /Credential digital/,
       // Fresh smoke participant has never generated a badge → "Générer mon badge".

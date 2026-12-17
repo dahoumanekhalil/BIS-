@@ -61,7 +61,7 @@ export function Footer() {
           <ul className="mt-4 space-y-2.5 text-sm text-white/80">
             <li>contact@bis-algeria.dz</li>
             <li>BIS Algeria</li>
-            <li>3-5 Jan 2027 · SAFEX Alger</li>
+            <li>3-5 Jan 2027 · Palais des Expositions, Alger</li>
           </ul>
         </div>
       </div>

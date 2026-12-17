@@ -6,6 +6,7 @@ import { EMAIL_TEMPLATES } from "@/lib/admin/email-templates";
 import { renderEmail, type EmailVars } from "@/lib/email/render";
 import { renderDbTemplate } from "@/lib/email/templates/db-render";
 import { getEmailBranding } from "@/lib/email/templates/branding";
+import { EMAIL_BRAND } from "@/lib/email/tokens";
 import { kickWorkerAsync } from "@/lib/email/worker";
 
 /**
@@ -59,10 +60,16 @@ export async function queueTemplatedEmail({
 
   // Prefer an active DB template with matching key (admin override), fall
   // back to the code catalog. A missing key in BOTH is a hard error.
-  const dbOverride = await prisma.emailTemplate.findFirst({
-    where: { key: templateKey, isActive: true }
-  });
+  // "system" templates (e.g. the super-admin digests) are code-only: a DB
+  // row with the same key is ignored, so an ADMIN holding
+  // settings.email.templates cannot rewrite mail sent to super-admins.
   const codeTemplate = EMAIL_TEMPLATES.find((t) => t.key === templateKey);
+  const dbOverride =
+    codeTemplate?.category === "system"
+      ? null
+      : await prisma.emailTemplate.findFirst({
+          where: { key: templateKey, isActive: true }
+        });
   if (!dbOverride && !codeTemplate) {
     return { ok: false, reason: `Unknown template: ${templateKey}` };
   }
@@ -123,6 +130,6 @@ export async function queueTemplatedEmail({
 }
 
 export const EVENT_VARS: Pick<EmailVars, "eventDate" | "eventVenue"> = {
-  eventDate: "3 – 5 janvier 2027",
-  eventVenue: "Palais des Expositions SAFEX, Alger"
+  eventDate: EMAIL_BRAND.eventDate,
+  eventVenue: EMAIL_BRAND.eventVenue
 };

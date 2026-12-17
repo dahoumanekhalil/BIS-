@@ -16,11 +16,11 @@ export const metadata = {
 // footer values. Update here to change everywhere.
 const contactConfig = {
   email: "contact@bis-algeria.dz",
-  venue: "SAFEX Alger",
-  venueLine2: "Palais des Expositions",
+  venue: "Palais des Expositions",
+  venueLine2: "Pins Maritimes (SAFEX)",
   city: "Alger, Algérie",
   eventDate: "3 · 5 Janvier 2027",
-  mapUrl: "https://www.google.com/maps/search/?api=1&query=Palais+des+Expositions+SAFEX+Alger"
+  mapUrl: "https://www.google.com/maps/search/?api=1&query=Palais+des+Expositions+Pins+Maritimes+Alger"
 } as const;
 
 const infoItems: ContactInfoItem[] = [

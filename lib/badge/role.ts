@@ -147,7 +147,7 @@ export const BIS_EVENT_2027 = {
   name: "Brand Impact Summit",
   edition: "2027",
   datesLabel: "03 – 05 Janvier 2027",
-  venue: "Palais des Expositions SAFEX",
+  venue: "Palais des Expositions – Pins Maritimes (SAFEX)",
   city: "Alger",
   website: "www.brandimpactsummit.org",
   hashtag: "#BIS2027"

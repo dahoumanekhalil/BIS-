@@ -93,7 +93,7 @@ async function main() {
       startsAt: new Date("2027-01-03T08:00:00Z"),
       endsAt: new Date("2027-01-05T18:00:00Z"),
       city: "Alger",
-      venue: "Palais des Expositions SAFEX",
+      venue: "Palais des Expositions – Pins Maritimes (SAFEX)",
       country: "DZ",
       expectedAttendees: 12611
     }

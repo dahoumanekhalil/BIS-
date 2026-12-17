@@ -86,7 +86,8 @@ export default async function EmailPage({
             gate: r.gate,
             ticketCode: r.ticketCode
           }}
-          templates={EMAIL_TEMPLATES}
+          // System templates (reports, diagnostics) are not meant for participants.
+          templates={EMAIL_TEMPLATES.filter((t) => t.category !== "system")}
           history={history}
         />
       </div>

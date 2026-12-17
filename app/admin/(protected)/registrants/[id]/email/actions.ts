@@ -12,6 +12,7 @@ import {
   composeEmailContent
 } from "@/lib/admin/email-templates";
 import { renderEmail, type EmailVars } from "@/lib/email/render";
+import { EMAIL_BRAND } from "@/lib/email/tokens";
 
 const schema = z.object({
   subject: z.string().trim().min(2, "Sujet requis").max(200),
@@ -63,7 +64,7 @@ export async function sendEmail(
 
   // Build the branded HTML + plain text from the composed content.
   const template = parsed.data.templateKey
-    ? EMAIL_TEMPLATES.find((t) => t.key === parsed.data.templateKey)
+    ? EMAIL_TEMPLATES.find((t) => t.key === parsed.data.templateKey && t.category !== "system")
     : undefined;
 
   // Payment-removal Phase 3: paymentAmount/paymentRef removed from the
@@ -76,8 +77,8 @@ export async function sendEmail(
     tier: (participant.tier ?? "").replace("_", " "),
     gate: participant.gate ?? "",
     ticketCode: participant.ticketCode ?? "",
-    eventDate: "3 – 5 janvier 2027",
-    eventVenue: "Palais des Expositions SAFEX, Alger"
+    eventDate: EMAIL_BRAND.eventDate,
+    eventVenue: EMAIL_BRAND.eventVenue
   };
 
   const content = composeEmailContent({
@@ -135,8 +136,10 @@ export async function sendEmail(
 
 export async function markEmailSent(id: string) {
   await requirePermission("registrants.email");
-  await prisma.emailMessage.update({
-    where: { id },
+  // Only manual participant mails still waiting in the outbox: system mails
+  // (reports, auth, ...) are never touched from here.
+  await prisma.emailMessage.updateMany({
+    where: { id, participantId: { not: null }, status: EmailStatus.QUEUED },
     data: { status: EmailStatus.SENT, sentAt: new Date() }
   });
   redirect(

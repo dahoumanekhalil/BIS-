@@ -22,6 +22,16 @@ import { sendAdminTestEmail } from "@/lib/email/triggers/admin";
 import { EMAIL_TEMPLATES } from "@/lib/admin/email-templates";
 import { safeErr } from "@/lib/log-safe";
 
+// "system" templates (SMTP test, super-admin digests) are code-only: the
+// mail queue ignores DB rows for these keys, so refuse to create one rather
+// than let the editor suggest it "replaces the system template".
+const CODE_ONLY_MESSAGE =
+  "Ce modèle système est défini dans le code et ne peut pas être remplacé.";
+function isCodeOnlyKey(key: string): boolean {
+  const k = key.trim().toLowerCase();
+  return EMAIL_TEMPLATES.some((t) => t.key.toLowerCase() === k && t.category === "system");
+}
+
 // ─── Admin server actions for /admin/settings/email/templates ───────────
 //
 // Every action here goes through requirePermission("settings.email.templates")
@@ -105,6 +115,9 @@ export async function saveTemplateAction(
     };
   }
   const data = parsed.data;
+  if (isCodeOnlyKey(data.key)) {
+    return { status: "error", message: CODE_ONLY_MESSAGE };
+  }
 
   const validationErrors = validateTemplatePayload({
     subject: data.subject,
@@ -252,6 +265,9 @@ export async function duplicateTemplateAction(
   const trimmedKey = newKey.trim().toLowerCase();
   if (!/^[a-z0-9][a-z0-9_-]*$/i.test(trimmedKey)) {
     return { status: "error", message: "Nouvelle clé invalide." };
+  }
+  if (isCodeOnlyKey(trimmedKey)) {
+    return { status: "error", message: CODE_ONLY_MESSAGE };
   }
   const clash = await prisma.emailTemplate.findUnique({ where: { key: trimmedKey } });
   if (clash) {

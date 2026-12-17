@@ -33,11 +33,11 @@ export const TEMPLATE_VARIABLES: TemplateVariable[] = [
 
   // Event
   { key: "eventDate", label: "Dates de l'événement", description: "Plage de dates BIS 2027", example: "3 – 5 janvier 2027", categories: ["event"] },
-  { key: "eventVenue", label: "Lieu de l'événement", description: "Site principal de l'événement", example: "Palais des Expositions SAFEX, Alger", categories: ["event"] },
+  { key: "eventVenue", label: "Lieu de l'événement", description: "Site principal de l'événement", example: "Palais des Expositions – Pins Maritimes (SAFEX)", categories: ["event"] },
 
   // Auth
-  { key: "verificationUrl", label: "Lien de vérification", description: "URL de vérification d'email (single-use)", example: "https://bis-algeria.dz/api/auth/verify-email?token=…", categories: ["auth"] },
-  { key: "resetUrl", label: "Lien de réinitialisation", description: "URL de reset de mot de passe (single-use)", example: "https://bis-algeria.dz/auth/mot-de-passe-reset?token=…", categories: ["auth"] },
+  { key: "verificationUrl", label: "Lien de vérification", description: "URL de vérification d'email (single-use)", example: "https://app.brandimpactsummit.org/api/auth/verify-email?token=…", categories: ["auth"] },
+  { key: "resetUrl", label: "Lien de réinitialisation", description: "URL de reset de mot de passe (single-use)", example: "https://app.brandimpactsummit.org/auth/mot-de-passe-reset?token=…", categories: ["auth"] },
   { key: "expiresInHours", label: "Expiration (heures)", description: "Durée de validité du lien", example: "24", categories: ["auth"] },
   { key: "issuedAt", label: "Émis le", description: "Horodatage ISO", example: "2027-01-02T09:00:00Z", categories: ["auth", "admin"] },
 

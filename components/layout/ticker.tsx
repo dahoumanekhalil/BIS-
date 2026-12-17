@@ -4,7 +4,7 @@ const items = [
   "6 intervenants confirmés",
   "Inscriptions ouvertes — places limitées",
   "GET+ SUMMIT 2027",
-  "SAFEX Alger",
+  "Palais des Expositions · Alger",
   "3-5 Janvier 2027"
 ];
 
