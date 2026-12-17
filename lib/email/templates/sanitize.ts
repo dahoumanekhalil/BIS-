@@ -51,7 +51,8 @@ const ALLOWED_STYLES: sanitizeHtmlLib.IOptions["allowedStyles"] = {
   "*": {
     color: [/^.*$/],
     "background-color": [/^.*$/],
-    "background": [/^(?!.*url\().*$/i],
+    // No url(), and no CSS escapes (`u\\72l(`) that could spell it.
+    "background": [/^(?!.*(url\(|\\)).*$/i],
     "font-family": [/^.*$/],
     "font-size": [/^\d+(px|pt|em|rem|%)$/],
     "font-weight": [/^(normal|bold|\d{3})$/],
@@ -82,6 +83,70 @@ const ALLOWED_STYLES: sanitizeHtmlLib.IOptions["allowedStyles"] = {
   }
 };
 
+// `decodeEntities: false` (needed to keep {{placeholders}} intact) means
+// sanitize-html checks the scheme of the RAW attribute text. A mail client
+// decodes entities and drops tab/newline/control chars before following a
+// link, so `jav&#x09;ascript:` or `&#106;avascript:` would slip through.
+// Decode entities, strip 0x00-0x20, then re-check the scheme ourselves.
+const NAMED_ENTITIES: Record<string, string> = {
+  colon: ":", tab: "\t", newline: "\n", amp: "&", lt: "<", gt: ">",
+  quot: '"', apos: "'", nbsp: " ", sol: "/", lpar: "(", rpar: ")"
+};
+
+function decodeEntities(value: string): string {
+  let out = value;
+  // Repeat so double-encoded input (`&amp;#106;`) is unwrapped as well.
+  for (let i = 0; i < 3; i++) {
+    const next = out.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);?/gi, (m, body: string) => {
+      const b = body.toLowerCase();
+      if (b.startsWith("#")) {
+        const cp = b.startsWith("#x") ? parseInt(b.slice(2), 16) : parseInt(b.slice(1), 10);
+        // Out-of-range code points would make fromCodePoint throw.
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
+      }
+      return NAMED_ENTITIES[b] ?? m;
+    });
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/** Normalised form a mail client would act on: decoded, no 0x00-0x20. */
+function normaliseUrl(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  return decodeEntities(value).replace(/[\u0000-\u0020\u007f-\u009f]/g, "");
+}
+
+/**
+ * True when the URL is relative / placeholder-only or uses an allowed
+ * scheme once normalised. Anything else (javascript:, vbscript:, data:
+ * for links, …) is rejected.
+ */
+function urlSchemeAllowed(value: string, allowed: readonly string[]): boolean {
+  const norm = normaliseUrl(value);
+  // Protocol-relative (`//host`) and UNC / backslash forms (`\\host\share`,
+  // `/\host`) reach a remote host without a scheme; a UNC image can trigger
+  // SMB/NTLM auth in Windows mail clients. Emails have no base URL anyway.
+  if (/^[\\/]{2}/.test(norm) || norm.includes("\\")) return false;
+  const m = /^([a-z][a-z0-9+.-]*):/i.exec(norm);
+  if (!m) return !/^[^/?#]*:/.test(norm); // no scheme at all → relative / {{var}}
+  return allowed.includes(m[1]!.toLowerCase());
+}
+
+const LINK_SCHEMES = ["http", "https", "mailto", "tel"] as const;
+const IMG_SCHEMES = ["http", "https", "data"] as const;
+
+function dropUnsafeUrl(
+  attribs: sanitizeHtmlLib.Attributes,
+  key: "href" | "src",
+  allowed: readonly string[]
+): sanitizeHtmlLib.Attributes {
+  if (attribs[key] === undefined || urlSchemeAllowed(attribs[key]!, allowed)) return attribs;
+  const { [key]: _dropped, ...rest } = attribs;
+  return rest;
+}
+
 const OPTIONS: sanitizeHtmlLib.IOptions = {
   allowedTags: SAFE_TAGS,
   allowedAttributes: SAFE_ATTRS,
@@ -89,6 +154,7 @@ const OPTIONS: sanitizeHtmlLib.IOptions = {
   // Only http/https/mailto/tel. `javascript:` is blocked by default but
   // enumerating the safe set is explicit-is-better.
   allowedSchemes: ["http", "https", "mailto", "tel"],
+  allowProtocolRelative: false,
   allowedSchemesByTag: {
     a: ["http", "https", "mailto", "tel"],
     img: ["http", "https", "data"] // data: images allowed for base64 logos
@@ -102,10 +168,14 @@ const OPTIONS: sanitizeHtmlLib.IOptions = {
     a: (tagName, attribs) => ({
       tagName,
       attribs: {
-        ...attribs,
+        ...dropUnsafeUrl(attribs, "href", LINK_SCHEMES),
         target: "_blank",
         rel: "noopener noreferrer"
       }
+    }),
+    img: (tagName, attribs) => ({
+      tagName,
+      attribs: dropUnsafeUrl(attribs, "src", IMG_SCHEMES)
     })
   },
   // NOTE: `sanitize-html` already strips <script>, <style>, on* attribute
@@ -136,8 +206,10 @@ export function detectDangerousPatterns(input: string): string[] {
   if (/<\s*object/i.test(input)) findings.push("balise <object> interdite");
   if (/<\s*embed/i.test(input)) findings.push("balise <embed> interdite");
   if (/\son\w+\s*=/i.test(input)) findings.push("gestionnaire d'événement JS (onclick, onload…) interdit");
-  if (/javascript\s*:/i.test(input)) findings.push("URL 'javascript:' interdite");
-  if (/vbscript\s*:/i.test(input)) findings.push("URL 'vbscript:' interdite");
+  // Also catch entity-encoded / whitespace-split forms (`jav&#x09;ascript:`).
+  const normalised = normaliseUrl(input);
+  if (/javascript\s*:/i.test(input) || /javascript:/i.test(normalised)) findings.push("URL 'javascript:' interdite");
+  if (/vbscript\s*:/i.test(input) || /vbscript:/i.test(normalised)) findings.push("URL 'vbscript:' interdite");
   if (/expression\s*\(/i.test(input)) findings.push("CSS expression() interdite");
   return findings;
 }

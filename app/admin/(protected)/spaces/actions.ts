@@ -9,7 +9,8 @@ import { audit } from "@/lib/admin/audit";
 import {
   activitiesSchema,
   exhibitorsSchema,
-  topicsSchema
+  topicsSchema,
+  withinItemCap
 } from "@/lib/admin/space-content";
 
 // Phase 17 — Spaces Management server actions.
@@ -519,6 +520,7 @@ export async function updateSpaceActivitiesAction(
   const { user } = await requirePermission("settings.manage");
   const parsedId = idSchema.safeParse(id);
   if (!parsedId.success) return { ok: false, message: "Identifiant invalide." };
+  if (!withinItemCap(activities)) return { ok: false, message: "Liste invalide ou trop longue." };
   const parsed = activitiesSchema.safeParse(activities);
   if (!parsed.success) {
     return { ok: false, message: parsed.error.issues[0]?.message ?? "" };
@@ -533,6 +535,7 @@ export async function updateSpaceTopicsAction(
   const { user } = await requirePermission("settings.manage");
   const parsedId = idSchema.safeParse(id);
   if (!parsedId.success) return { ok: false, message: "Identifiant invalide." };
+  if (!withinItemCap(topics)) return { ok: false, message: "Liste invalide ou trop longue." };
   const parsed = topicsSchema.safeParse(topics);
   if (!parsed.success) {
     return { ok: false, message: parsed.error.issues[0]?.message ?? "" };
@@ -547,6 +550,7 @@ export async function updateSpaceExhibitorsAction(
   const { user } = await requirePermission("settings.manage");
   const parsedId = idSchema.safeParse(id);
   if (!parsedId.success) return { ok: false, message: "Identifiant invalide." };
+  if (!withinItemCap(exhibitors)) return { ok: false, message: "Liste invalide ou trop longue." };
   const parsed = exhibitorsSchema.safeParse(exhibitors);
   if (!parsed.success) {
     return { ok: false, message: parsed.error.issues[0]?.message ?? "" };

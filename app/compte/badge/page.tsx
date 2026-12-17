@@ -20,6 +20,7 @@ import {
   REGISTRATION_STATUS_LABEL
 } from "@/lib/account/labels";
 import { RegistrationStatus } from "@prisma/client";
+import { safeErr } from "@/lib/log-safe";
 
 export const metadata = { title: "Mon badge" };
 
@@ -130,10 +131,7 @@ export default async function CompteBadgePage() {
   } catch (err) {
     // Log the error CODE only — never a token, hash or secret.
     // eslint-disable-next-line no-console
-    console.error(
-      "[compte/badge] QR unavailable:",
-      err instanceof Error ? err.name + ":" + err.message : "unknown"
-    );
+    console.error("[compte/badge] QR unavailable:", safeErr(err));
     unavailableReason = "ERROR";
   }
 

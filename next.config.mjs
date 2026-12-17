@@ -62,12 +62,9 @@ const nextConfig = {
   reactStrictMode: true,
   // Do not advertise the framework/version in an `X-Powered-By` header.
   poweredByHeader: false,
-  images: {
-    remotePatterns: [
-      { protocol: "https", hostname: "images.unsplash.com" },
-      { protocol: "https", hostname: "api.dicebear.com" }
-    ]
-  },
+  // Nothing uses next/image, so the /_next/image optimizer stays off and
+  // no remote origins are allowed through it (smaller attack surface).
+  images: { unoptimized: true },
   experimental: {
     optimizePackageImports: ["clsx"]
   },
@@ -86,7 +83,7 @@ const nextConfig = {
             value: "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox"
           }
         ]
-      }
+      },
       {
         // The service worker must always be re-fetched so a bad version can be
         // replaced immediately, and may control the whole origin.

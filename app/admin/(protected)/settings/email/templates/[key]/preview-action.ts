@@ -1,5 +1,7 @@
 "use server";
 
+import { z } from "zod";
+
 import { requirePermission } from "@/lib/admin/auth";
 import { renderDbTemplate } from "@/lib/email/templates/db-render";
 import { getEmailBranding } from "@/lib/email/templates/branding";
@@ -16,7 +18,18 @@ export type PreviewResult =
   | { ok: true; html: string; text: string; subject: string; warnings: string[] }
   | { ok: false; message: string };
 
-export async function previewTemplateAction(input: {
+// Same caps as the save path (../actions.ts) so a preview cannot do more
+// sanitizer work than a save would.
+const previewSchema = z.object({
+  subject: z.string().max(300),
+  preheader: z.string().max(300),
+  htmlBody: z.string().max(200_000),
+  textBody: z.string().max(50_000),
+  useHeader: z.boolean(),
+  useFooter: z.boolean()
+});
+
+export async function previewTemplateAction(rawInput: {
   subject: string;
   preheader: string;
   htmlBody: string;
@@ -25,6 +38,11 @@ export async function previewTemplateAction(input: {
   useFooter: boolean;
 }): Promise<PreviewResult> {
   await requirePermission("settings.email.templates");
+  const parsedInput = previewSchema.safeParse(rawInput);
+  if (!parsedInput.success) {
+    return { ok: false, message: "Contenu invalide ou trop long." };
+  }
+  const input = parsedInput.data;
 
   const errors = validateTemplatePayload({
     subject: input.subject,

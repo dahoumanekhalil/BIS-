@@ -36,6 +36,15 @@ const urlOpt = z
     "L'URL doit commencer par http(s)://"
   );
 
+/**
+ * Cheap length gate applied BEFORE zod parses a list: zod 3 can spend
+ * excessive memory validating oversized constrained collections
+ * (GHSA-mrhx-c7xc-m3w5), so an over-long array never reaches the schema.
+ */
+export function withinItemCap(value: unknown): boolean {
+  return Array.isArray(value) && value.length <= MAX_ITEMS;
+}
+
 export const activitySchema = z.object({
   title: trimmedShort,
   description: trimmedLong
