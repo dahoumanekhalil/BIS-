@@ -384,6 +384,10 @@ model AccountUser {
   passwordHash    String
   lastLoginAt     DateTime?
   emailVerifiedAt DateTime?
+  // Where the account was created: "APP" (public mobile app, User-Agent
+  // "BISApp/") or "WEB" (browser). NULL = created before this field existed.
+  // Used only for statistics (daily/weekly report); never for access control.
+  signupChannel   String?   @db.VarChar(8)
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 

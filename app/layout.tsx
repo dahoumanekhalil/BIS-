@@ -39,7 +39,7 @@ export const metadata: Metadata = {
     "BIS Algeria",
     "Sommet Alger",
     "GET+ Summit",
-    "CIC Alger",
+    "Palais des Expositions Alger",
     "African impact summit",
     "Identity Growth Legacy",
     "Marque Algérie"
@@ -85,7 +85,7 @@ export default async function RootLayout({
     "@type": "Event",
     name: eventInfo.name,
     startDate: eventInfo.dateISO,
-    endDate: eventInfo.dateISO,
+    endDate: eventInfo.dateEndISO,
     eventAttendanceMode: "https://schema.org/OfflineEventAttendanceMode",
     eventStatus: "https://schema.org/EventScheduled",
     location: {

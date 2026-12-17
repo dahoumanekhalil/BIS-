@@ -14,16 +14,22 @@ export function DeleteRegistrantButton({
 }) {
   const [open, setOpen] = useState(false);
   const [confirmText, setConfirmText] = useState("");
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   const router = useRouter();
 
-  const canDelete = confirmText.trim().toUpperCase() === "SUPPRIMER";
+  const canDelete =
+    confirmText.trim().toUpperCase() === "SUPPRIMER" && reason.trim().length >= 5;
 
   function submit() {
     if (!canDelete) return;
     startTransition(async () => {
       try {
-        await deleteRegistrant(id);
+        setError(null);
+        const res = await deleteRegistrant(id, reason);
+        // Only returns when the deletion was refused (success redirects).
+        if (res && !res.ok) setError(res.message);
       } catch (e) {
         // Server action redirects on success — an actual error would land here.
         // NEXT_REDIRECT is thrown by redirect(); we swallow that as expected.
@@ -100,13 +106,28 @@ export function DeleteRegistrantButton({
                 </h2>
                 <p className="mt-1 text-[13px] leading-relaxed text-ink/65">
                   Cette action est <strong>irréversible</strong>. L&apos;inscrit,
-                  son ticket, ses paiements et son historique de check-in
-                  seront supprimés définitivement.
+                  son ticket et son badge (historique inclus) seront supprimés
+                  définitivement. Impossible si l&apos;inscrit a déjà un check-in :
+                  annulez alors son inscription.
                 </p>
               </div>
             </div>
 
             <label className="mt-5 block">
+              <span className="block text-[10.5px] font-bold uppercase tracking-[0.2em] text-ink/55">
+                Motif (obligatoire, conservé dans le journal)
+              </span>
+              <textarea
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                maxLength={500}
+                rows={2}
+                className="mt-1.5 w-full rounded-btn border border-line bg-white px-3 py-2 text-[13px] text-ink outline-none focus:border-red-400 focus:ring-2 focus:ring-red-400/20"
+                aria-label="Motif de la suppression"
+              />
+            </label>
+
+            <label className="mt-4 block">
               <span className="block text-[10.5px] font-bold uppercase tracking-[0.2em] text-ink/55">
                 Tapez « SUPPRIMER » pour confirmer
               </span>
@@ -119,6 +140,12 @@ export function DeleteRegistrantButton({
                 aria-label="Confirmation"
               />
             </label>
+
+            {error && (
+              <p role="alert" className="mt-3 text-[12.5px] font-semibold text-red-700">
+                {error}
+              </p>
+            )}
 
             <div className="mt-5 flex items-center justify-end gap-3">
               <button

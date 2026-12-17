@@ -90,10 +90,10 @@ async function main() {
       tagline: "Le sommet de l'impact africain",
       description:
         "Le sommet stratégique où les marques sont construites comme des actifs financiers, des outils de souveraineté et des vecteurs d'influence. Trois piliers : Identity, Growth, Legacy.",
-      startsAt: new Date("2027-11-15T08:00:00Z"),
-      endsAt: new Date("2027-11-17T18:00:00Z"),
+      startsAt: new Date("2027-01-03T08:00:00Z"),
+      endsAt: new Date("2027-01-05T18:00:00Z"),
       city: "Alger",
-      venue: "CIC Alger",
+      venue: "Palais des Expositions – Pins Maritimes (SAFEX)",
       country: "DZ",
       expectedAttendees: 12611
     }

@@ -233,7 +233,7 @@ export default async function ProgrammePage() {
             </h2>
             <p className="mx-auto mt-6 max-w-xl text-[15px] leading-relaxed text-white/70">
               Réservez votre badge et recevez votre pass digital pour naviguer sur
-              les quatre lignes de BIS 2027, du 15 au 17 novembre.
+              les quatre lignes de BIS 2027, du 3 au 5 janvier 2027.
             </p>
             <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
               <Link href="/inscription" className="btn-lime-lg">

@@ -110,7 +110,7 @@ export function SpeakersDirectory({
           {filtered.length} {filtered.length > 1 ? "intervenants" : "intervenant"}{" "}
           affichés
         </span>
-        <span className="hidden sm:inline">Édition 2027 · CIC Alger</span>
+        <span className="hidden sm:inline">Édition 2027 · Palais des Expositions, Alger</span>
       </div>
 
       {/* Grid */}

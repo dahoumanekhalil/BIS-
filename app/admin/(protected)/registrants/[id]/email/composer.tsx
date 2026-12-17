@@ -2,6 +2,7 @@
 
 import { useActionState, useEffect, useMemo, useRef, useState } from "react";
 import { useFormStatus } from "react-dom";
+import { EMAIL_BRAND } from "@/lib/email/tokens";
 import {
   CATEGORY_LABEL,
   EMAIL_TEMPLATES,
@@ -76,8 +77,8 @@ export function EmailComposer({
       tier: (participant.tier ?? "").replace("_", " "),
       gate: participant.gate ?? "",
       ticketCode: participant.ticketCode ?? "",
-      eventDate: "3 – 5 janvier 2017",
-      eventVenue: "CIC Alger"
+      eventDate: EMAIL_BRAND.eventDate,
+      eventVenue: EMAIL_BRAND.eventVenue
     }),
     [participant]
   );

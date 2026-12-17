@@ -6,6 +6,7 @@ import { EMAIL_TEMPLATES } from "@/lib/admin/email-templates";
 import { renderEmail, type EmailVars } from "@/lib/email/render";
 import { renderDbTemplate } from "@/lib/email/templates/db-render";
 import { getEmailBranding } from "@/lib/email/templates/branding";
+import { EMAIL_BRAND } from "@/lib/email/tokens";
 import { kickWorkerAsync } from "@/lib/email/worker";
 
 /**
@@ -123,6 +124,6 @@ export async function queueTemplatedEmail({
 }
 
 export const EVENT_VARS: Pick<EmailVars, "eventDate" | "eventVenue"> = {
-  eventDate: "3 – 5 janvier 2017",
-  eventVenue: "CIC Alger"
+  eventDate: EMAIL_BRAND.eventDate,
+  eventVenue: EMAIL_BRAND.eventVenue
 };

@@ -21,7 +21,7 @@ export function StatusForm({
   currentNotes: string;
 }) {
   const [state, formAction] = useActionState(
-    updateApplication.bind(null, applicationId),
+    updateApplication.bind(null, applicationId, currentStatus),
     initial
   );
 

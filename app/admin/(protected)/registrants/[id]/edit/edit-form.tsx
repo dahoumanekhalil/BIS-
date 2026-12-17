@@ -76,7 +76,6 @@ export function EditRegistrantForm({
             type="tel"
             label="Téléphone"
             defaultValue={init.phone}
-            required
             error={err.phone}
           />
           <Field

@@ -2,9 +2,8 @@
 
 import { z } from "zod";
 import { revalidatePath } from "next/cache";
-import { prisma } from "@/lib/db";
 import { requirePermission } from "@/lib/admin/auth";
-import { audit } from "@/lib/admin/audit";
+import { reviewApplicationRecord } from "@/lib/admin/crm/service";
 import { ApplicationStatus } from "@prisma/client";
 
 const schema = z.object({
@@ -19,6 +18,7 @@ export type UpdateApplicationState =
 
 export async function updateApplication(
   applicationId: string,
+  expectedStatus: string,
   _prev: UpdateApplicationState,
   formData: FormData
 ): Promise<UpdateApplicationState> {
@@ -28,43 +28,29 @@ export async function updateApplication(
     status: String(formData.get("status") ?? ""),
     reviewNotes: String(formData.get("reviewNotes") ?? "")
   });
-  if (!parsed.success) {
+  const expected = z.nativeEnum(ApplicationStatus).safeParse(expectedStatus);
+  if (!parsed.success || !expected.success) {
     return { status: "error", message: "Données invalides." };
   }
 
-  const existing = await prisma.application.findUnique({
-    where: { id: applicationId },
-    select: { id: true, status: true }
+  const result = await reviewApplicationRecord({
+    applicationId,
+    adminId: user.id,
+    expectedStatus: expected.data,
+    nextStatus: parsed.data.status,
+    notes: parsed.data.reviewNotes || null
   });
-  if (!existing) {
-    return { status: "error", message: "Candidature introuvable." };
+  if (!result.ok) {
+    return {
+      status: "error",
+      message:
+        result.code === "NOT_FOUND"
+          ? "Candidature introuvable."
+          : result.code === "CONFLICT"
+            ? "Cette candidature a été modifiée entre-temps par quelqu'un d'autre. Rechargez la page."
+            : "Changement de statut non autorisé (une décision ne peut être que rouverte)."
+    };
   }
-
-  const nextStatus = parsed.data.status;
-  const notes = parsed.data.reviewNotes;
-
-  const updated = await prisma.application.update({
-    where: { id: applicationId },
-    data: {
-      status: nextStatus,
-      reviewNotes: notes || null,
-      reviewedById: user.id,
-      reviewedAt: new Date()
-    },
-    select: { id: true, status: true, type: true }
-  });
-
-  await audit({
-    userId: user.id,
-    action: "application.update",
-    entity: "Application",
-    entityId: updated.id,
-    meta: {
-      from: existing.status,
-      to: updated.status,
-      type: updated.type
-    }
-  });
 
   revalidatePath(`/admin/applications`);
   revalidatePath(`/admin/applications/${applicationId}`);

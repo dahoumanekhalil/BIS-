@@ -72,7 +72,7 @@ export default async function AdminDashboardPage({
               Bonjour, {firstName}
             </h2>
             <p className="mt-1 text-[14.5px] text-ink/70">
-              Voici l&apos;état du sommet · 3-5 janvier 2027 · CIC Alger
+              Voici l&apos;état du sommet · 3-5 janvier 2027 · Palais des Expositions, Alger
             </p>
           </div>
           <div className="flex flex-wrap gap-2.5">

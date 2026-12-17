@@ -91,7 +91,7 @@ export default async function SpeakersPage() {
                   <span className="relative inline-flex h-2 w-2 rounded-full bg-lime" />
                 </span>
                 <p className="text-[11px] font-bold uppercase tracking-[0.28em] text-white/80">
-                  GET+ SUMMIT 2027 · CIC ALGER
+                  GET+ SUMMIT 2027 · PALAIS DES EXPOSITIONS ALGER
                 </p>
               </div>
 

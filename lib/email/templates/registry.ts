@@ -32,12 +32,12 @@ export const TEMPLATE_VARIABLES: TemplateVariable[] = [
   { key: "email", label: "Email", description: "Adresse email du destinataire", example: "fatima@example.com", categories: ["profile"] },
 
   // Event
-  { key: "eventDate", label: "Dates de l'Ã©vÃ©nement", description: "Plage de dates BIS 2027", example: "3 â€“ 5 janvier 2017", categories: ["event"] },
-  { key: "eventVenue", label: "Lieu de l'Ã©vÃ©nement", description: "Site principal de l'Ã©vÃ©nement", example: "CIC Alger", categories: ["event"] },
+  { key: "eventDate", label: "Dates de l'Ã©vÃ©nement", description: "Plage de dates BIS 2027", example: "3 – 5 janvier 2027", categories: ["event"] },
+  { key: "eventVenue", label: "Lieu de l'Ã©vÃ©nement", description: "Site principal de l'Ã©vÃ©nement", example: "Palais des Expositions – Pins Maritimes (SAFEX)", categories: ["event"] },
 
   // Auth
-  { key: "verificationUrl", label: "Lien de vÃ©rification", description: "URL de vÃ©rification d'email (single-use)", example: "https://bis-algeria.dz/api/auth/verify-email?token=â€¦", categories: ["auth"] },
-  { key: "resetUrl", label: "Lien de rÃ©initialisation", description: "URL de reset de mot de passe (single-use)", example: "https://bis-algeria.dz/auth/mot-de-passe-reset?token=â€¦", categories: ["auth"] },
+  { key: "verificationUrl", label: "Lien de vÃ©rification", description: "URL de vÃ©rification d'email (single-use)", example: "https://app.brandimpactsummit.org/api/auth/verify-email?token=â€¦", categories: ["auth"] },
+  { key: "resetUrl", label: "Lien de rÃ©initialisation", description: "URL de reset de mot de passe (single-use)", example: "https://app.brandimpactsummit.org/auth/mot-de-passe-reset?token=â€¦", categories: ["auth"] },
   { key: "expiresInHours", label: "Expiration (heures)", description: "DurÃ©e de validitÃ© du lien", example: "24", categories: ["auth"] },
   { key: "issuedAt", label: "Ã‰mis le", description: "Horodatage ISO", example: "2027-11-14T09:00:00Z", categories: ["auth", "admin"] },
 

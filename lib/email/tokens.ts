@@ -46,15 +46,36 @@ export type EmailBrandInfo = {
   programmeUrl: string;
 };
 
+// Public address of the site used in email links. During the current period
+// the site lives on the app sub-domain; at go-live set NEXT_PUBLIC_SITE_URL to
+// https://brandimpactsummit.org (no code change). Only an https origin is
+// accepted (http only for localhost, for local development).
+export const DEFAULT_SITE_URL = "https://app.brandimpactsummit.org";
+export function resolveSiteUrl(raw: string | undefined): string {
+  const v = (raw ?? "").trim().replace(/\/+$/, "");
+  try {
+    const u = new URL(v);
+    const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+    const okProto = u.protocol === "https:" || (u.protocol === "http:" && local);
+    if (okProto && !u.username && !u.password && (u.pathname === "/" || u.pathname === "") && !u.search && !u.hash) {
+      return u.origin;
+    }
+  } catch {
+    /* fall through */
+  }
+  return DEFAULT_SITE_URL;
+}
+export const SITE_URL = resolveSiteUrl(process.env.NEXT_PUBLIC_SITE_URL);
+
 export const EMAIL_BRAND: EmailBrandInfo = {
   eventName: "Algeria Brand Impact Summit",
   editionLabel: "BIS 2027",
-  eventDate: "15 – 17 novembre 2027",
-  eventVenue: "CIC Alger",
+  eventDate: "3 – 5 janvier 2027",
+  eventVenue: "Palais des Expositions – Pins Maritimes (SAFEX)",
   eventCity: "Alger, Algérie",
   legalName: "Algeria Brand Impact Summit",
   // Only URLs that actually exist on the marketing site are used.
-  siteUrl: "https://bis-algeria.dz",
-  contactUrl: "https://bis-algeria.dz/contact",
-  programmeUrl: "https://bis-algeria.dz/programme"
+  siteUrl: SITE_URL,
+  contactUrl: `${SITE_URL}/contact`,
+  programmeUrl: `${SITE_URL}/programme`
 };

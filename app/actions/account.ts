@@ -1,6 +1,7 @@
 "use server";
 
 import { redirect } from "next/navigation";
+import { headers } from "next/headers";
 import { z } from "zod";
 import { deleteAccountData } from "@/lib/account/delete-account";
 import { prisma } from "@/lib/db";
@@ -93,7 +94,14 @@ export async function registerAccount(
   let user: { id: string; email: string; firstName: string; lastName: string };
   try {
     user = await prisma.accountUser.create({
-      data: { firstName, lastName, email, passwordHash: hashPassword(password) },
+      data: {
+        firstName,
+        lastName,
+        email,
+        passwordHash: hashPassword(password),
+        // Statistics only (report: app vs website signups).
+        signupChannel: ((await headers()).get("user-agent") ?? "").includes("BISApp/") ? "APP" : "WEB"
+      },
       select: { id: true, email: true, firstName: true, lastName: true }
     });
   } catch (error) {
